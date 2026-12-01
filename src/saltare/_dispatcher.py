@@ -57,6 +57,15 @@ _state = threading.local()
 # wrapper calls `set_proxy_headers` before invoking _core.serve).
 _proxy_headers_enabled = False
 
+# v1.14: trusted reverse-proxy allowlist. Uvicorn's `--forwarded-allow-ips`:
+# X-Forwarded-* is honoured only when the TCP peer matches this list (exact
+# IP, CIDR, or "*"). Defaults to loopback so enabling `proxy_headers` on a
+# directly-exposed server cannot be spoofed by an arbitrary client.
+_forwarded_allow_ips: tuple[str, ...] = ("127.0.0.1", "::1")
+
+# v1.14: ASGI `root_path` for apps mounted under a reverse-proxy prefix.
+_root_path: str = ""
+
 # v1.3: per-request X-Request-ID. When set to a non-empty header name
 # (e.g. b"x-request-id"), the dispatcher generates an 8-byte hex ID
 # per HTTP request, attaches it to `scope["x-request-id"]`, and echoes
@@ -83,6 +92,54 @@ def set_proxy_headers(enabled: bool) -> None:
     `saltare.run()` wrapper just before the I/O loop starts."""
     global _proxy_headers_enabled
     _proxy_headers_enabled = bool(enabled)
+
+
+def set_forwarded_allow_ips(value: str | None) -> None:
+    """Configure the peers allowed to supply X-Forwarded-* headers.
+
+    Comma-separated exact IPs, CIDR blocks, or `*` for "trust everyone".
+    `None` keeps the loopback default.
+    """
+    global _forwarded_allow_ips
+    if value is None:
+        return
+    entries = tuple(
+        part.strip() for part in str(value).split(",") if part.strip()
+    )
+    _forwarded_allow_ips = entries or ("127.0.0.1", "::1")
+
+
+def set_root_path(path: str | None) -> None:
+    """Set the ASGI `root_path` (mount prefix) surfaced on every scope."""
+    global _root_path
+    _root_path = str(path) if path else ""
+
+
+def _peer_trusted(peer: str | None) -> bool:
+    """True when `peer` may supply proxy headers per the allowlist."""
+    if "*" in _forwarded_allow_ips:
+        return True
+    if not peer:
+        return False
+    if peer in _forwarded_allow_ips:
+        return True
+    # CIDR support is opt-in and imports `ipaddress` lazily; the common
+    # exact-IP case above never touches the stdlib module.
+    if any("/" in e for e in _forwarded_allow_ips):
+        import ipaddress as _ip
+        try:
+            addr = _ip.ip_address(peer)
+        except ValueError:
+            return False
+        for entry in _forwarded_allow_ips:
+            if "/" not in entry:
+                continue
+            try:
+                if addr in _ip.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def set_request_id_header(name: str | None) -> None:
@@ -432,7 +489,7 @@ def prewarm_app(app: Any) -> None:
         "headers": [(b"host", b"saltare-prewarm")],
         "server": ("127.0.0.1", 0),
         "client": None,
-        "root_path": "",
+        "root_path": _root_path,
     }
 
     received = False
@@ -619,13 +676,16 @@ def _apply_proxy_headers(
     return effective_scheme, effective_client, effective_server
 
 
-# v1.7 ASGI 3.0 `extensions` marker. Empty dict shared by every scope
-# (HTTP + WS). Apps that consult `scope["extensions"]` (the FastAPI
-# lifespan-state helper, Django Channels' middleware that probes for
-# server-side extension support) now see a real dict instead of
-# `KeyError`. We don't advertise any extensions yet — `saltare.sendfile`
-# remains an ASGI-message-type extension, not a scope-level one.
-_SCOPE_EXTENSIONS: dict[str, Any] = {}
+# v1.7 ASGI 3.0 `extensions` marker (v1.14: advertise what we actually
+# implement). `http.response.trailers` was supported since v1.3 but never
+# advertised, so frameworks that gate on the extension never emitted them.
+# `http.response.pathsend` is the standard spelling of saltare.sendfile;
+# `http.response.early_hint` emits 103 before the final headers.
+_SCOPE_EXTENSIONS: dict[str, Any] = {
+    "http.response.trailers": {},
+    "http.response.pathsend": {},
+    "http.response.early_hint": {},
+}
 
 # v1.2: pre-built wire-format byte constants. Each response used to rebuild
 # `b"server: " + _SERVER_HEADER + b"\r\n"` (one `+` allocation), the
@@ -850,6 +910,41 @@ def _status_line(status: int) -> bytes:
         return cached
     reason = _REASONS.get(status, "OK")
     return f"HTTP/1.1 {status} {reason}\r\n".encode("ascii")
+
+
+# v1.14: RFC 7231 Date header, cached per wall-clock second. Uvicorn emits
+# it on every response; formatting it per request would be a needless cost
+# on the hot path.
+_DATE_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_DATE_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+_date_cache: tuple[int, bytes] = (-1, b"")
+
+
+def _date_header() -> bytes:
+    global _date_cache
+    import time as _time
+    now = int(_time.time())
+    cached = _date_cache
+    if cached[0] == now:
+        return cached[1]
+    tm = _time.gmtime(now)
+    line = (
+        "date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n"
+        % (
+            _DATE_DAYS[tm.tm_wday],
+            tm.tm_mday,
+            _DATE_MONTHS[tm.tm_mon - 1],
+            tm.tm_year,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        )
+    ).encode("ascii")
+    _date_cache = (now, line)
+    return line
 
 
 # ---------------------------------------------------------------------------
@@ -1207,6 +1302,8 @@ def ws_open(
     server_host: str,
     server_port: int,
     scheme: str,
+    client_host: bytes = b"",
+    client_port: int = 0,
 ) -> tuple[int, bool, bytes, bool, str, str, bool]:
     """Start a WebSocket coroutine, push the websocket.connect event, and
     pump the loop. Returns 7-tuple:
@@ -1261,17 +1358,27 @@ def ws_open(
     # any per-IP rate limiting that lives in the consumer.
     base_scheme = "wss" if scheme == "https" else "ws"
     effective_scheme = base_scheme
-    effective_client: tuple[str, int] | None = None
+    peer_ip: str | None = None
+    if client_host:
+        try:
+            peer_ip = client_host.decode("ascii")
+        except UnicodeDecodeError:
+            peer_ip = None
+    effective_client: tuple[str, int] | None = (
+        (peer_ip, int(client_port)) if peer_ip else None
+    )
     effective_server: tuple[str, int] = (server_host, server_port)
-    if _proxy_headers_enabled:
+    if _proxy_headers_enabled and _peer_trusted(peer_ip):
         # `_apply_proxy_headers` speaks http/https; translate back to
         # ws/wss after the proxy-aware scheme is known.
-        proxy_scheme, effective_client, effective_server = _apply_proxy_headers(
+        proxy_scheme, proxy_client, effective_server = _apply_proxy_headers(
             headers,
             "https" if base_scheme == "wss" else "http",
             server_host,
             server_port,
         )
+        if proxy_client is not None:
+            effective_client = proxy_client
         effective_scheme = "wss" if proxy_scheme == "https" else "ws"
 
     tstate = _ensure_state()
@@ -1286,7 +1393,7 @@ def ws_open(
         "headers": headers,
         "server": effective_server,
         "client": effective_client,
-        "root_path": "",
+        "root_path": _root_path,
         "subprotocols": subprotocols,
         # v1.7 ASGI 3.0 — shared lifespan state + extensions marker
         # (same dict references as the HTTP path).
@@ -1581,7 +1688,7 @@ _HTTP_SEND_YIELD_BYTES = 64 * 1024
 # Hard cap on per-WS connection outgoing buffer. A slow consumer with a
 # fast producer used to grow `outgoing` without bound. Above the cap we
 # mark the connection closed; the bridge tears it down on the next pump.
-_WS_OUTGOING_MAX_BYTES = 1024 * 1024
+_WS_OUTGOING_MAX_BYTES = 16 * 1024 * 1024
 
 # v1.7.1 WebSocket upgrade pump budget. Channels' `AuthMiddlewareStack`
 # does an async session lookup on every connect — the consumer's task
@@ -1593,6 +1700,14 @@ _WS_OUTGOING_MAX_BYTES = 1024 * 1024
 # this are real bugs or DB latency, not legitimate connects, and a
 # timeout-mapped 408 is the right answer there.
 _WS_UPGRADE_DEADLINE_S = 2.0
+
+
+def set_ws_max_size(size: int) -> None:
+    """v1.14: cap a single inbound/outbound WebSocket message. 0 keeps
+    the 16 MiB default (uvicorn's `--ws-max-size` default)."""
+    global _WS_OUTGOING_MAX_BYTES
+    if int(size) > 0:
+        _WS_OUTGOING_MAX_BYTES = int(size)
 
 
 def set_ws_upgrade_deadline(secs: float) -> None:
@@ -1826,11 +1941,11 @@ class _HttpState:
 
     async def _send(self, message: dict[str, Any]) -> None:
         mtype = message.get("type")
-        if mtype == "saltare.sendfile":
-            # v1.4 ASGI extension. App emits this in lieu of
-            # `http.response.start` + `http.response.body` to ask the
-            # server to push a file directly via `sendfile(2)`. Zig
-            # opens the file, fstat()s for the size, writes status +
+        if mtype in ("saltare.sendfile", "http.response.pathsend"):
+            # v1.4 ASGI extension (and v1.14 standard spelling). App emits
+            # this in lieu of `http.response.start` + `http.response.body`
+            # to ask the server to push a file directly via `sendfile(2)`.
+            # Zig opens the file, fstat()s for the size, writes status +
             # headers (with `Content-Length` from the stat), then
             # `sendfile`s the body — bytes never enter Python.
             #
@@ -1840,6 +1955,11 @@ class _HttpState:
             if self.headers_done or self.headers_sent:
                 return  # ASGI violation; can't switch mid-response
             path = message.get("path", "")
+            if isinstance(path, bytes):
+                try:
+                    path = path.decode("utf-8")
+                except UnicodeDecodeError:
+                    return
             if not isinstance(path, str) or not path:
                 return
             self._sendfile_path = path
@@ -1851,6 +1971,29 @@ class _HttpState:
             self.headers_done = True
             self.headers_sent = True
             self.body_done = True
+            return
+        if mtype == "http.response.early_hint":
+            # v1.14 ASGI extension: emit an interim 103 before the final
+            # response head. Only valid before `http.response.start`.
+            if self.headers_done or self.headers_sent:
+                return
+            links = message.get("links", ())
+            parts: list[bytes] = []
+            for link in links:
+                if isinstance(link, str):
+                    link = link.encode("latin-1", "replace")
+                if not isinstance(link, (bytes, bytearray)) or not link:
+                    continue
+                # Header-injection guard: no CR/LF in a Link value.
+                link = bytes(link).replace(b"\r", b"").replace(b"\n", b"")
+                parts.append(link)
+            if not parts:
+                return
+            self.outgoing.append(
+                b"HTTP/1.1 103 Early Hints\r\nlink: "
+                + b", ".join(parts)
+                + b"\r\n\r\n"
+            )
             return
         if mtype == "http.response.start":
             if self.headers_done:
@@ -2238,6 +2381,7 @@ class _HttpState:
         parts: list[bytes] = [
             _status_line(self.status),
             _SERVER_LINE,
+            _date_header(),
             _CONNECTION_KEEPALIVE_LINE if self.ka else _CONNECTION_CLOSE_LINE,
         ]
         # v1.3: optional X-Request-ID + Server-Timing, plus the traceparent
@@ -2387,6 +2531,8 @@ def http_dispatch_start(
     server_port: int,
     keep_alive: int,
     scheme: str,
+    client_host: bytes = b"",
+    client_port: int = 0,
     http_version: str = "1.1",
 ) -> tuple[int, bytes, bool]:
     """Begin a streaming dispatch. Returns (handle, initial_chunks, done).
@@ -2413,13 +2559,23 @@ def http_dispatch_start(
     # `.lower()` pass and the per-header tuple rebuild it forced.
     headers = raw_headers
     effective_scheme = scheme
-    effective_client: tuple[str, int] | None = None
+    peer_ip: str | None = None
+    if client_host:
+        try:
+            peer_ip = client_host.decode("ascii")
+        except UnicodeDecodeError:
+            peer_ip = None
+    effective_client: tuple[str, int] | None = (
+        (peer_ip, int(client_port)) if peer_ip else None
+    )
     effective_server: tuple[str, int] = (server_host, server_port)
 
-    if _proxy_headers_enabled:
-        effective_scheme, effective_client, effective_server = _apply_proxy_headers(
+    if _proxy_headers_enabled and _peer_trusted(peer_ip):
+        effective_scheme, proxy_client, effective_server = _apply_proxy_headers(
             headers, scheme, server_host, server_port,
         )
+        if proxy_client is not None:
+            effective_client = proxy_client
 
     # v1.3: synthesise the request ID up front so the app sees it in
     # scope (as `scope["x-request-id"]`) AND `_emit_headers` can echo
@@ -2443,7 +2599,7 @@ def http_dispatch_start(
         "headers": headers,
         "server": effective_server,
         "client": effective_client,
-        "root_path": "",
+        "root_path": _root_path,
         # ASGI 3.0 — shared lifespan state + extensions marker dict.
         # Both are required reads by uvicorn-compatible middleware
         # (Django Channels' `AuthMiddlewareStack`, FastAPI lifespan
@@ -2722,6 +2878,7 @@ def _build_wire(
     parts: list[bytes] = [
         _status_line(status),
         _SERVER_LINE,
+        _date_header(),
         _CONNECTION_KEEPALIVE_LINE if keep_alive else _CONNECTION_CLOSE_LINE,
     ]
     if extra_headers:

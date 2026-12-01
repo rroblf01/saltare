@@ -147,6 +147,18 @@ def run(
     ws_handshake_timeout: float = 2.0,
     ws_compression_level: int = 6,
     ws_compression_server_takeover: bool = False,
+    root_path: str = "",
+    forwarded_allow_ips: str | None = None,
+    ws_max_size: int = 0,
+    max_requests: int = 0,
+    respawn_workers: bool = False,
+    sd_notify: bool = False,
+    ssl_ciphers: str | None = None,
+    ssl_min_version: str | None = None,
+    ssl_cert_reqs: int = 0,
+    ssl_keyfile_password: str | None = None,
+    inactivity_timeouts: bool = True,
+    h2_prior_knowledge: bool = False,
 ) -> None:
     """Run an ASGI application under saltare.
 
@@ -340,6 +352,10 @@ def run(
         int(max_request_body),
     )
     _dispatcher.set_traceparent_propagation(bool(traceparent_propagation))
+    # v1.14: ASGI root_path, trusted-proxy allowlist, WS message cap.
+    _dispatcher.set_root_path(root_path)
+    _dispatcher.set_forwarded_allow_ips(forwarded_allow_ips)
+    _dispatcher.set_ws_max_size(int(ws_max_size))
     # v1.7.1: tunable WS handshake budget (Phase 1 + 2 pump deadline).
     _dispatcher.set_ws_upgrade_deadline(float(ws_handshake_timeout))
     # v1.9: WebSocket permessage-deflate compression configuration.
@@ -423,4 +439,15 @@ def run(
         int(bool(ws_reject_log)),
         int(ws_pump_interval_ms),
         int(bool(http2)),
+        forwarded_allow_ips,
+        int(ws_max_size),
+        int(max_requests),
+        int(bool(respawn_workers)),
+        int(bool(sd_notify)),
+        ssl_ciphers,
+        ssl_min_version,
+        int(ssl_cert_reqs),
+        ssl_keyfile_password,
+        int(bool(inactivity_timeouts)),
+        int(bool(h2_prior_knowledge)),
     )

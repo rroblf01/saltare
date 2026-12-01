@@ -40,6 +40,13 @@ var g_master_should_stop = std.atomic.Value(bool).init(false);
 /// strictly need the value, just the wakeup side-effect on `pause()`.
 var g_master_sigchld_count = std.atomic.Value(u32).init(0);
 
+/// v1.14: optional respawn hook. `module.zig` installs a function that
+/// forks + runs one worker for the given slot; `master.zig` never imports
+/// module.zig (that would be a cycle), so the function pointer keeps the
+/// fork implementation where the Python context lives.
+pub var respawn_fn: ?*const fn (u32) c.pid_t = null;
+pub var respawn_enabled: bool = false;
+
 fn masterStopHandler(_: c_int) callconv(.c) void {
     g_master_should_stop.store(true, .seq_cst);
 }
@@ -120,6 +127,23 @@ pub fn manage(pids: []c.pid_t) void {
         // policy: if any worker dies, the pod dies.
         const reaped = reapDead(pids);
         if (reaped > 0 and !g_master_should_stop.load(.seq_cst)) {
+            if (respawn_enabled) {
+                if (respawn_fn) |spawn| {
+                    var restarted: usize = 0;
+                    for (pids, 0..) |*slot, i| {
+                        if (slot.* != -1) continue;
+                        const pid = spawn(@intCast(i));
+                        if (pid > 0) {
+                            slot.* = pid;
+                            restarted += 1;
+                        }
+                    }
+                    if (restarted > 0) {
+                        std.log.info("saltare master: respawned {d} worker(s)", .{restarted});
+                        continue;
+                    }
+                }
+            }
             std.log.warn(
                 "saltare master: worker exited unexpectedly, propagating shutdown",
                 .{},

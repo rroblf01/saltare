@@ -49,6 +49,9 @@ const Funcs = struct {
     SSL_CTX_check_private_key: *const fn (*Ctx) callconv(.c) c_int,
     SSL_CTX_load_verify_locations: *const fn (*Ctx, [*c]const u8, [*c]const u8) callconv(.c) c_int,
     SSL_CTX_set_verify: *const fn (*Ctx, c_int, ?*anyopaque) callconv(.c) void,
+    SSL_CTX_set_cipher_list: *const fn (*Ctx, [*c]const u8) callconv(.c) c_int,
+    SSL_CTX_set_default_passwd_cb: *const fn (*Ctx, PasswdCb) callconv(.c) void,
+    SSL_CTX_set_default_passwd_cb_userdata: *const fn (*Ctx, ?*anyopaque) callconv(.c) void,
     SSL_CTX_set_alpn_protos: *const fn (*Ctx, [*c]const u8, c_uint) callconv(.c) c_int,
     // Server-side ALPN selection. Unlike SSL_CTX_set_alpn_protos (which is the
     // *client* offer list), a server picks the protocol from the client's
@@ -117,6 +120,25 @@ fn alpnSelectH2(
 const SSL_VERIFY_NONE: c_int = 0x00;
 const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 0x02;
+
+const PasswdCb = *const fn ([*c]u8, c_int, c_int, ?*anyopaque) callconv(.c) c_int;
+
+/// v1.14: password for an encrypted private key. Set once before the
+/// context is built; the callback below is invoked synchronously inside
+/// `SSL_CTX_use_PrivateKey_file`.
+var g_key_password: ?[*:0]const u8 = null;
+
+fn passwordCb(buf: [*c]u8, size: c_int, rwflag: c_int, userdata: ?*anyopaque) callconv(.c) c_int {
+    _ = rwflag;
+    _ = userdata;
+    const pw = g_key_password orelse return 0;
+    const pw_slice = std.mem.span(pw);
+    if (size <= 0) return 0;
+    const n = @min(pw_slice.len, @as(usize, @intCast(size - 1)));
+    @memcpy(buf[0..n], pw_slice[0..n]);
+    buf[n] = 0;
+    return @intCast(n);
+}
 
 var funcs: ?Funcs = null;
 var libssl_handle: ?*anyopaque = null;
@@ -225,6 +247,10 @@ pub fn newContext(
     verify_client: bool,
     enable_ktls: bool,
     enable_http2: bool,
+    ciphers: [*c]const u8,
+    min_version: [*c]const u8,
+    cert_reqs: c_int,
+    key_password: [*c]const u8,
 ) InitError!*Ctx {
     if (!loadFuncs()) return InitError.LibSslNotFound;
     const f = funcs.?;
@@ -236,12 +262,30 @@ pub fn newContext(
     // Refuse anything older than TLS 1.2 — TLS 1.0/1.1 are obsolete.
     // SSL_CTX_set_min_proto_version is a macro in the headers; the actual
     // ABI call is SSL_CTX_ctrl with cmd=SET_MIN_PROTO_VERSION.
-    _ = f.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null);
+    var min_ver: c_long = TLS1_2_VERSION;
+    if (min_version != null) {
+        const mv = std.mem.span(min_version);
+        if (std.mem.eql(u8, mv, "tls1.3")) min_ver = 0x0304;
+    }
+    _ = f.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, min_ver, null);
+
+    if (ciphers != null) {
+        if (f.SSL_CTX_set_cipher_list(ctx, ciphers) != 1) {
+            return InitError.LoadCert;
+        }
+    }
 
     if (session_cache_size > 0) {
         _ = f.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_SERVER, null);
         _ = f.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_SIZE, @intCast(session_cache_size), null);
     }
+
+    if (key_password != null) {
+        g_key_password = key_password;
+        f.SSL_CTX_set_default_passwd_cb(ctx, &passwordCb);
+        f.SSL_CTX_set_default_passwd_cb_userdata(ctx, null);
+    }
+    defer g_key_password = null;
 
     if (f.SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1) {
         return InitError.LoadCert;
@@ -262,12 +306,13 @@ pub fn newContext(
             return InitError.LoadCert;
         }
     }
-    if (verify_client) {
-        f.SSL_CTX_set_verify(
-            ctx,
-            SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-            null,
-        );
+    if (verify_client or cert_reqs > 0) {
+        const reqs: c_int = switch (cert_reqs) {
+            2 => SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+            1 => SSL_VERIFY_PEER,
+            else => SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+        };
+        f.SSL_CTX_set_verify(ctx, reqs, null);
     }
 
     // v1.12 (macOS): kernel TLS is Linux-only — don't ask OpenSSL for

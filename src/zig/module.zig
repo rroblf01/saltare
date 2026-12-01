@@ -221,10 +221,22 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     var ws_reject_log_flag: c_int = 0;
     var ws_pump_interval_ms: c_uint = 50;
     var http2_flag: c_int = 0;
+    // v1.14 additions (appended to the ABI, never inserted).
+    var forwarded_allow_ips_z: [*c]const u8 = null;
+    var ws_max_size: c_ulonglong = 16 * 1024 * 1024;
+    var max_requests: c_ulonglong = 0;
+    var respawn_workers_flag: c_int = 0;
+    var sd_notify_flag: c_int = 0;
+    var ssl_ciphers_z: [*c]const u8 = null;
+    var ssl_min_version_z: [*c]const u8 = null;
+    var ssl_cert_reqs: c_int = 0;
+    var ssl_key_password_z: [*c]const u8 = null;
+    var inactivity_timeouts_flag: c_int = 1;
+    var h2_prior_knowledge_flag: c_int = 0;
 
     if (py.PyArg_ParseTuple(
         args,
-        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi",
+        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizzizii",
         &app,
         &host_z,
         &port,
@@ -279,6 +291,17 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         &ws_reject_log_flag,
         &ws_pump_interval_ms,
         &http2_flag,
+        &forwarded_allow_ips_z,
+        &ws_max_size,
+        &max_requests,
+        &respawn_workers_flag,
+        &sd_notify_flag,
+        &ssl_ciphers_z,
+        &ssl_min_version_z,
+        &ssl_cert_reqs,
+        &ssl_key_password_z,
+        &inactivity_timeouts_flag,
+        &h2_prior_knowledge_flag,
     ) == 0) {
         return null;
     }
@@ -318,6 +341,12 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         .tcp_fastopen_qlen = tcp_fastopen_qlen,
         .max_request_uri = @intCast(max_request_uri),
         .max_request_head_bytes = @intCast(max_request_head_bytes),
+        .ws_max_size = @intCast(ws_max_size),
+        .max_requests_per_worker = @intCast(max_requests),
+        .respawn_workers = respawn_workers_flag != 0,
+        .sd_notify = sd_notify_flag != 0,
+        .inactivity_timeouts = inactivity_timeouts_flag != 0,
+        .h2_prior_knowledge = h2_prior_knowledge_flag != 0,
     };
     // v1.6 access-log path filter: split the comma-separated CSV the
     // Python wrapper passes us into a heap-allocated slice-of-slices.
@@ -375,6 +404,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         .access_log_exclude = if (access_log_exclude_buf) |buf| buf else &.{},
         .ws_reject_log = ws_reject_log_flag != 0,
         .ws_pump_interval_ms = @intCast(ws_pump_interval_ms),
+        .forwarded_allow_ips = if (forwarded_allow_ips_z != null) std.mem.span(forwarded_allow_ips_z) else null,
     };
     const uds_path = if (uds_path_z != null) std.mem.span(uds_path_z) else null;
 
@@ -394,7 +424,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     // serve() time with a clear Python exception, not at first connection.
     var tls_ctx: ?*tls.Ctx = null;
     if (both_set) {
-        tls_ctx = tls.newContext(ssl_cert_z, ssl_key_z, tls_session_cache, ssl_ca_z, ssl_verify_client_flag != 0, ktls_flag != 0, http2_flag != 0) catch |err| {
+        tls_ctx = tls.newContext(ssl_cert_z, ssl_key_z, tls_session_cache, ssl_ca_z, ssl_verify_client_flag != 0, ktls_flag != 0, http2_flag != 0, ssl_ciphers_z, ssl_min_version_z, ssl_cert_reqs, ssl_key_password_z) catch |err| {
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrintSentinel(
                 &msg_buf,
@@ -512,6 +542,53 @@ fn runSingleWorker(
 /// `runSingleWorker` against the master's bound `listen_fd`, then
 /// supervises them via `master_mod.manage`. Returns once every child
 /// has exited. The master never serves traffic itself.
+const WorkerCtx = struct {
+    app: *py.PyObject,
+    host: []const u8,
+    port: c_int,
+    is_tls: bool,
+    tls_ctx: ?*tls.Ctx,
+    timeouts: server.Timeouts,
+    limits: server.Limits,
+    obs: server.Observability,
+    uds_path: ?[]const u8,
+    listen_fd: c_int,
+    ktls: bool,
+};
+
+var g_worker_ctx: ?*WorkerCtx = null;
+
+/// Fork one worker and (in the child) run the full lifespan + I/O loop.
+/// Returns the child pid in the master, or never returns in the child.
+/// Installed into `master.zig` as a function pointer so respawn does not
+/// need a module import cycle.
+fn spawnWorker(index: u32) c.pid_t {
+    const ctx = g_worker_ctx orelse return -1;
+    const pid = c.fork();
+    if (pid != 0) return pid;
+
+    if (comptime builtin.os.tag == .linux) {
+        _ = prctl(PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0));
+    }
+    var name_buf: [16]u8 = undefined;
+    const wname = std.fmt.bufPrint(&name_buf, "saltare:wkr{d}", .{index}) catch "saltare:wkr";
+    setProcName(wname);
+    const result = runSingleWorker(
+        ctx.app,
+        ctx.host,
+        ctx.port,
+        ctx.is_tls,
+        ctx.tls_ctx,
+        ctx.timeouts,
+        ctx.limits,
+        ctx.obs,
+        ctx.uds_path,
+        ctx.listen_fd,
+        ctx.ktls,
+    );
+    std.c._exit(if (result == null) 1 else 0);
+}
+
 fn runMultiWorker(
     app: *py.PyObject,
     host: []const u8,
@@ -543,9 +620,31 @@ fn runMultiWorker(
     freezePython();
     setProcName("saltare:master");
 
+    var ctx = WorkerCtx{
+        .app = app,
+        .host = host,
+        .port = port,
+        .is_tls = is_tls,
+        .tls_ctx = tls_ctx,
+        .timeouts = timeouts,
+        .limits = limits,
+        .obs = obs,
+        .uds_path = uds_path,
+        .listen_fd = listen_fd,
+        .ktls = ktls,
+    };
+    g_worker_ctx = &ctx;
+    defer g_worker_ctx = null;
+    master_mod.respawn_fn = &spawnWorker;
+    master_mod.respawn_enabled = limits.respawn_workers or limits.max_requests_per_worker > 0;
+    defer {
+        master_mod.respawn_fn = null;
+        master_mod.respawn_enabled = false;
+    }
+
     var spawned: usize = 0;
     while (spawned < n) : (spawned += 1) {
-        const pid = c.fork();
+        const pid = spawnWorker(@intCast(spawned));
         if (pid < 0) {
             // Fork failed mid-way: terminate any children we already
             // forked, then surface the error.
@@ -561,37 +660,6 @@ fn runMultiWorker(
             _ = c.close(listen_fd);
             py.PyErr_SetString(py.PyExc_RuntimeError, "saltare: fork() failed during worker spawn");
             return null;
-        }
-        if (pid == 0) {
-            // Child. Tell the kernel to send SIGTERM if the master goes
-            // away unexpectedly (so an SIGKILL'd master doesn't leave
-            // orphan workers behind, which would then take the full
-            // shutdown_timeout to notice the world ended).
-            //
-            // v1.12 (macOS): PR_SET_PDEATHSIG has no Darwin equivalent.
-            // The two idiomatic substitutes are a kqueue EVFILT_PROC
-            // watch on the parent pid, or a Dispatch Source — both need
-            // the supervisor (`master.zig`) to own a kqueue descriptor and
-            // poll it, which is a larger change than this knob justifies.
-            // Without it a SIGKILL'd master leaves workers that keep
-            // serving until their own idle timeouts fire, which is the
-            // same exposure a single-worker deployment already has when it
-            // is SIGKILLed. Documented rather than silently different:
-            // see the multi-worker section of the README.
-            if (comptime builtin.os.tag == .linux) {
-                _ = prctl(PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0));
-            }
-            // Operational ergonomics: rename in `ps` / `top` so
-            // operators see `saltare:wkr0` instead of the full
-            // `python -OO -m saltare main:app ...` command line.
-            var name_buf: [16]u8 = undefined;
-            const wname = std.fmt.bufPrint(&name_buf, "saltare:wkr{d}", .{spawned}) catch "saltare:wkr";
-            setProcName(wname);
-            const result = runSingleWorker(app, host, port, is_tls, tls_ctx, timeouts, limits, obs, uds_path, listen_fd, ktls);
-            // Child must exit — we don't return up the Python call stack.
-            // Use the conventional `_exit` to skip atexit handlers (which
-            // might double-flush stdio with the master).
-            std.c._exit(if (result == null) 1 else 0);
         }
         pids[spawned] = pid;
     }

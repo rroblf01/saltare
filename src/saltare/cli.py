@@ -87,7 +87,7 @@ _ensure_optimized()
 from saltare import __version__, run  # noqa: E402
 
 
-def _load_app(target: str) -> Any:
+def _load_app(target: str, *, factory: bool = False) -> Any:
     module_name, sep, attr = target.partition(":")
     if not sep or not module_name or not attr:
         raise SystemExit(
@@ -101,11 +101,45 @@ def _load_app(target: str) -> Any:
             f"cannot import module {module_name!r}: {exc}"
         ) from exc
     try:
-        return getattr(module, attr)
+        app = getattr(module, attr)
     except AttributeError as exc:
         raise SystemExit(
             f"module {module_name!r} has no attribute {attr!r}"
         ) from exc
+    if factory:
+        if not callable(app):
+            raise SystemExit(f"app factory {target!r} is not callable")
+        app = app()
+    return app
+
+
+def _load_env_file(path: str) -> None:
+    """Minimal `.env` loader (`KEY=VALUE`, `#` comments, optional quotes).
+
+    Existing environment variables win, matching python-dotenv's default
+    `override=False` and uvicorn's `--env-file` behaviour.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError as exc:
+        raise SystemExit(f"cannot read env file {path!r}: {exc}") from exc
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise SystemExit(
+                f"invalid line {lineno} in env file {path!r}: {raw.rstrip()!r}"
+            )
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
 
 
 # Mirrors the recogniser inside `src/zig/server.zig::applyRuntimeKey`.
@@ -247,6 +281,108 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         metavar="PATH",
         help="bind a Unix domain socket at PATH instead of host:port",
+    )
+    parser.add_argument(
+        "--root-path",
+        type=str,
+        default="",
+        metavar="PATH",
+        help="ASGI root_path for apps mounted under a reverse-proxy prefix (default '')",
+    )
+    parser.add_argument(
+        "--factory",
+        action="store_true",
+        help="treat the app target as a factory: call it and serve the returned ASGI app",
+    )
+    parser.add_argument(
+        "--app-dir",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="add DIR to sys.path before importing the app (repeatable)",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="load KEY=VALUE pairs from FILE before importing the app (existing env wins)",
+    )
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        default="info",
+        choices=("trace", "debug", "info", "warning", "error", "critical"),
+        help="root Python logging level (default info; trace maps to debug)",
+    )
+    parser.add_argument(
+        "--forwarded-allow-ips",
+        type=str,
+        default="127.0.0.1,::1",
+        metavar="LIST",
+        help="comma-separated IPs/CIDRs allowed to set X-Forwarded-* (default loopback; '*' trusts all)",
+    )
+    parser.add_argument(
+        "--ws-max-size",
+        type=int,
+        default=0,
+        metavar="BYTES",
+        help="max WebSocket message size (default 16 MiB; 0 keeps the default)",
+    )
+    parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=0,
+        metavar="N",
+        help="recycle each worker after N requests (0 = never; like gunicorn's max-requests)",
+    )
+    parser.add_argument(
+        "--respawn-workers",
+        action="store_true",
+        help="respawn a crashed worker instead of shutting the whole cluster down",
+    )
+    parser.add_argument(
+        "--sd-notify",
+        action="store_true",
+        help="send READY=1/STOPPING=1 to systemd via NOTIFY_SOCKET",
+    )
+    parser.add_argument(
+        "--ssl-ciphers",
+        type=str,
+        default=None,
+        metavar="LIST",
+        help="OpenSSL cipher list for TLS (passed to SSL_CTX_set_cipher_list)",
+    )
+    parser.add_argument(
+        "--ssl-min-version",
+        type=str,
+        default=None,
+        choices=("tls1.2", "tls1.3"),
+        help="minimum TLS protocol version (default: OpenSSL's)",
+    )
+    parser.add_argument(
+        "--ssl-cert-reqs",
+        type=int,
+        default=0,
+        choices=(0, 1, 2),
+        help="TLS client-cert requirement: 0=none, 1=optional, 2=required",
+    )
+    parser.add_argument(
+        "--ssl-keyfile-password",
+        type=str,
+        default=None,
+        metavar="PASS",
+        help="password for an encrypted TLS private key (prefer the env var)",
+    )
+    parser.add_argument(
+        "--no-inactivity-timeouts",
+        action="store_true",
+        help="restore v1.13 total-duration body/write timeouts instead of re-arming on activity",
+    )
+    parser.add_argument(
+        "--h2-prior-knowledge",
+        action="store_true",
+        help="accept an HTTP/2 connection preface without requiring the h2c upgrade",
     )
     parser.add_argument(
         "--metrics-path",
@@ -596,7 +732,22 @@ def main(argv: list[str] | None = None) -> None:
             "for HTTP APIs are usually 100+)\n"
         )
 
-    app = _load_app(args.app)
+    # v1.14: root Python logging level (uvicorn parity). `trace` is
+    # accepted as an alias for `debug`; the C core keeps writing its own
+    # structured lines to stderr.
+    import logging as _logging
+    _logging.basicConfig(
+        level=_logging.DEBUG if args.log_level == "trace" else getattr(
+            _logging, args.log_level.upper()
+        ),
+    )
+
+    if args.env_file:
+        _load_env_file(args.env_file)
+    for _dir in reversed(args.app_dir or []):
+        sys.path.insert(0, _dir)
+
+    app = _load_app(args.app, factory=args.factory)
     run(
         app,
         host=args.host,
@@ -677,4 +828,16 @@ def main(argv: list[str] | None = None) -> None:
         ws_handshake_timeout=args.ws_handshake_timeout,
         ws_compression_level=args.ws_compression_level,
         ws_compression_server_takeover=args.ws_compression_server_takeover,
+        root_path=args.root_path,
+        forwarded_allow_ips=args.forwarded_allow_ips,
+        ws_max_size=args.ws_max_size,
+        max_requests=args.max_requests,
+        respawn_workers=args.respawn_workers,
+        sd_notify=args.sd_notify,
+        ssl_ciphers=args.ssl_ciphers,
+        ssl_min_version=args.ssl_min_version,
+        ssl_cert_reqs=args.ssl_cert_reqs,
+        ssl_keyfile_password=args.ssl_keyfile_password or os.environ.get("SALTARE_SSL_KEY_PASSWORD"),
+        inactivity_timeouts=not args.no_inactivity_timeouts,
+        h2_prior_knowledge=args.h2_prior_knowledge,
     )

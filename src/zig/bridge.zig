@@ -276,6 +276,8 @@ pub fn httpDispatchStart(
     initial_body: []const u8,
     more_body: bool,
     keep_alive: bool,
+    client_host: []const u8,
+    client_port: c_int,
     allocator: std.mem.Allocator,
 ) ?HttpStart {
     const gstate = py.PyGILState_Ensure();
@@ -316,7 +318,7 @@ pub fn httpDispatchStart(
     //        initial_body, more_body, host, port, keep_alive, scheme)
     const result = py.PyObject_CallFunction(
         g_http_start.?,
-        "Os#y#y#y#Oy#iOiiO",
+        "Os#y#y#y#Oy#iOiiOy#i",
         g_app.?,
         @as([*c]const u8, @ptrCast(req.method().ptr)),
         @as(py.Py_ssize_t, @intCast(req.method().len)),
@@ -334,6 +336,9 @@ pub fn httpDispatchStart(
         g_server_port,
         @as(c_int, if (keep_alive) 1 else 0),
         g_scheme.?,
+        @as([*c]const u8, @ptrCast(client_host.ptr)),
+        @as(py.Py_ssize_t, @intCast(client_host.len)),
+        client_port,
     ) orelse {
         py.PyErr_Print();
         return null;
@@ -783,7 +788,12 @@ pub const WsTick = struct {
 };
 
 /// Caller (server.zig) does NOT hold the GIL. We re-acquire here.
-pub fn wsOpen(req: http.Request, allocator: std.mem.Allocator) ?WsOpen {
+pub fn wsOpen(
+    req: http.Request,
+    client_host: []const u8,
+    client_port: c_int,
+    allocator: std.mem.Allocator,
+) ?WsOpen {
     const gstate = py.PyGILState_Ensure();
     defer py.PyGILState_Release(gstate);
 
@@ -815,7 +825,7 @@ pub fn wsOpen(req: http.Request, allocator: std.mem.Allocator) ?WsOpen {
 
     const result = py.PyObject_CallFunction(
         g_ws_open.?,
-        "Os#y#y#y#OOiO",
+        "Os#y#y#y#OOiOy#i",
         g_app.?,
         @as([*c]const u8, @ptrCast(req.method().ptr)),
         @as(py.Py_ssize_t, @intCast(req.method().len)),
@@ -829,6 +839,9 @@ pub fn wsOpen(req: http.Request, allocator: std.mem.Allocator) ?WsOpen {
         g_server_host.?,
         g_server_port,
         g_scheme.?,
+        @as([*c]const u8, @ptrCast(client_host.ptr)),
+        @as(py.Py_ssize_t, @intCast(client_host.len)),
+        client_port,
     ) orelse {
         py.PyErr_Print();
         return null;

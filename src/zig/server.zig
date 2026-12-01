@@ -381,6 +381,11 @@ pub const Observability = struct {
     /// current draining state without flipping it (idempotent probe
     /// for monitoring). Off by default. No Python dispatch.
     drain_path: ?[]const u8 = null,
+    /// v1.14: comma-separated IPs/CIDRs allowed to supply X-Forwarded-*
+    /// when `proxy_headers` is on. `null` / empty keeps the loopback
+    /// default; `"*"` trusts every peer. Used by the Zig rate limiter so
+    /// a spoofed header cannot dodge a per-IP bucket.
+    forwarded_allow_ips: ?[]const u8 = null,
 };
 
 /// Resource ceilings that turn the architectural RAM win into a guaranteed
@@ -467,6 +472,22 @@ pub const Limits = struct {
     /// with 431 before allocating the large pool buffer. Tighter than
     /// the implicit pool-buffer ceiling (~64 KiB). RFC 7230 §3.2.5.
     max_request_head_bytes: u32 = 0,
+    /// v1.14: max WebSocket message size (uvicorn's `--ws-max-size`,
+    /// default 16 MiB). Applies to fragmented inbound reassembly and the
+    /// Python outbound cap.
+    ws_max_size: usize = 16 * 1024 * 1024,
+    /// v1.14: recycle a worker after this many requests (0 = never).
+    max_requests_per_worker: u64 = 0,
+    /// v1.14: respawn a crashed worker instead of tearing the cluster down.
+    respawn_workers: bool = false,
+    /// v1.14: send `READY=1` to systemd once the listener is accepting.
+    sd_notify: bool = false,
+    /// v1.14: re-arm body/write timeouts on activity rather than from the
+    /// start of the phase. Enabled by default; false restores the v1.13
+    /// total-duration semantics.
+    inactivity_timeouts: bool = true,
+    /// v1.14: accept an HTTP/2 connection preface without the h2c upgrade.
+    h2_prior_knowledge: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -521,7 +542,62 @@ fn peerKey(addr_storage: *const c.struct_sockaddr_storage) ?[16]u8 {
     return null;
 }
 
-/// Parse the leftmost address in an X-Forwarded-For header value into a
+/// Format `conn.peer_key` as an IP string for `scope["client"]` and the
+/// trusted-proxy allowlist. Returns "" for UDS / unknown peers. The caller
+/// owns the buffer; 64 bytes covers the longest IPv6 form.
+fn peerIpString(conn: *const Connection, buf: *[64]u8) []const u8 {
+    if (!conn.has_peer_key) return "";
+    const key = &conn.peer_key;
+    const v4_mapped = key[0] == 0 and key[1] == 0 and key[2] == 0 and key[3] == 0 and
+        key[4] == 0 and key[5] == 0 and key[6] == 0 and key[7] == 0 and
+        key[8] == 0 and key[9] == 0 and key[10] == 0xff and key[11] == 0xff;
+    if (v4_mapped) {
+        return std.fmt.bufPrint(
+            buf,
+            "{d}.{d}.{d}.{d}",
+            .{ key[12], key[13], key[14], key[15] },
+        ) catch "";
+    }
+    if (c.inet_ntop(c.AF_INET6, @ptrCast(key), @ptrCast(buf), @intCast(buf.len)) == null) return "";
+    return std.mem.sliceTo(buf[0..], 0);
+}
+
+/// v1.14: is this connection's TCP peer allowed to supply X-Forwarded-*
+/// (and have those headers used as the rate-limit key)? Default policy
+/// is loopback; `*` trusts everyone; entries may be IPs or CIDR blocks.
+fn peerMayProxy(conn: *const Connection) bool {
+    if (!conn.has_peer_key) return false;
+    const csv = g_obs.forwarded_allow_ips orelse "127.0.0.1,::1";
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+
+        const slash = std.mem.indexOfScalar(u8, entry, '/');
+        const base = if (slash) |i| entry[0..i] else entry;
+        const prefix: u8 = if (slash) |i| blk: {
+            const bits = std.fmt.parseInt(u8, entry[i + 1 ..], 10) catch continue;
+            if (bits > 128) continue;
+            break :blk bits;
+        } else 128;
+
+        const allowed = parseFirstForwardedIp(base) orelse continue;
+        if (prefix == 128) {
+            if (std.mem.eql(u8, &allowed, &conn.peer_key)) return true;
+            continue;
+        }
+        const full = prefix / 8;
+        const rem: u3 = @intCast(prefix % 8);
+        if (!std.mem.eql(u8, allowed[0..full], conn.peer_key[0..full])) continue;
+        if (rem == 0) return true;
+        const shift: u3 = @intCast(8 - @as(u8, rem));
+        const mask: u8 = @as(u8, 0xFF) << shift;
+        if ((allowed[full] & mask) == (conn.peer_key[full] & mask)) return true;
+    }
+    return false;
+}
+
 /// 16-byte key matching the v4-mapped form `peerKey` produces. Tolerates
 /// surrounding whitespace and bracketed IPv6 (`[::1]`). Returns null if
 /// no parseable address is found — caller falls back to TCP peer IP.
@@ -2645,6 +2721,31 @@ fn bindUnixSocket(path: []const u8) !c_int {
     return fd;
 }
 
+/// v1.14: systemd readiness notification. Best-effort and silent — a
+/// missing/!=NOTIFY_SOCKET socket is not an error.
+fn sdNotify(message: []const u8) void {
+    const path_z = std.c.getenv("NOTIFY_SOCKET") orelse return;
+    const path = std.mem.span(@as([*:0]const u8, @ptrCast(path_z)));
+    if (path.len == 0) return;
+    const fd = c.socket(c.AF_UNIX, c.SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+
+    var addr: c.struct_sockaddr_un = std.mem.zeroes(c.struct_sockaddr_un);
+    addr.sun_family = c.AF_UNIX;
+    const abstract = path[0] == '@';
+    const src = if (abstract) path[1..] else path;
+    if (src.len >= addr.sun_path.len) return;
+    if (abstract) {
+        addr.sun_path[0] = 0;
+        @memcpy(addr.sun_path[1..][0..src.len], src);
+    } else {
+        @memcpy(addr.sun_path[0..src.len], src);
+    }
+    const addr_len: c.socklen_t = @intCast(@offsetOf(c.struct_sockaddr_un, "sun_path") + src.len + @intFromBool(!abstract) + @intFromBool(abstract));
+    _ = c.sendto(fd, @ptrCast(message.ptr), message.len, 0, @ptrCast(&addr), addr_len);
+}
+
 pub fn run(
     host: []const u8,
     port: u16,
@@ -2819,6 +2920,7 @@ pub fn run(
     } else {
         std.log.info("saltare listening on {s}:{d}", .{ host, port });
     }
+    if (g_limits.sd_notify) sdNotify("READY=1\n");
 
     // v1.11 PEP 684 groundwork: the event loop is now a re-entrant function
     // (its own Loop + Runtime + pool + wheel), so an own-GIL sub-interpreter
@@ -2869,6 +2971,7 @@ fn serveLoop(listen_fd: c_int) !void {
             // backlog connections), and stamp the deadline.
             drain_started_sec = @intCast(wheel.nowSec());
             loop.remove(listen_fd);
+            if (g_limits.sd_notify) sdNotify("STOPPING=1\n");
             std.log.info("saltare draining: {d}s timeout, {d} active conns", .{
                 g_timeouts.shutdown_secs,
                 g_active_conns.load(.seq_cst),
@@ -3715,7 +3818,15 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
     const r = connRead(conn, data[conn.read_total..]);
     switch (r.status) {
         .ok => {},
-        .would_block, .want_read => return,
+        .would_block, .want_read => {
+            // v1.14: with h2 prior knowledge the preface may already be in
+            // the user buffer. Process it instead of returning just because
+            // the socket has nothing new.
+            if (conn.read_total == 0) {
+                if (conn.ssl != null) epollWantRead(loop, conn);
+                return;
+            }
+        },
         .want_write => {
             loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
                 loop.remove(conn.fd);
@@ -3866,6 +3977,14 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
             conn.dispatch_active = !start.done;
             conn.request_in_flight = true;
             _ = g_total_requests.fetchAdd(1, .seq_cst);
+    // v1.14: worker recycling — gunicorn's `--max-requests`. Once this
+    // worker has served its budget, start draining; the master respawns a
+    // fresh worker when `max_requests_per_worker` is set.
+    if (g_limits.max_requests_per_worker > 0 and
+        g_total_requests.load(.seq_cst) >= g_limits.max_requests_per_worker)
+    {
+        g_draining.store(true, .seq_cst);
+    }
             _ = g_in_flight.fetchAdd(1, .seq_cst);
             conn.response_status = 0;
             conn.bytes_sent = 0;
@@ -4085,6 +4204,22 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
             },
         }
         conn.read_total += r.n;
+        // v1.14: HTTP/2 prior knowledge (RFC 7540 §3.4) — accept the
+        // connection preface without the h2c Upgrade dance when enabled.
+        if (conn.parsed == null and g_limits.h2_prior_knowledge and
+            conn.read_total >= 24 and
+            std.mem.startsWith(u8, data[0..conn.read_total], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+        {
+            initHttp2Conn(loop, conn);
+            doReadHttp2(loop, conn);
+            return;
+        }
+        // v1.14: body timeout is an inactivity timer by default. Re-arm on
+        // every successful read so a slow but progressing 2 MB upload is
+        // not killed at the 30 s mark (uvicorn has no total body timeout).
+        if (g_limits.inactivity_timeouts and conn.parsed != null) {
+            conn.armTimer(g_timeouts.body_secs);
+        }
 
         // v1.4 explicit head-bytes cap. The implicit ceiling is the
         // pool buffer size (~16 KiB small / 64 KiB large); this lets
@@ -4378,7 +4513,10 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
 
         const r = connRead(conn, remaining_buf);
         switch (r.status) {
-            .ok => conn.read_total += r.n,
+            .ok => {
+                conn.read_total += r.n;
+                if (g_limits.inactivity_timeouts) conn.armTimer(g_timeouts.body_secs);
+            },
             .would_block, .want_read => {
                 if (conn.ssl != null) epollWantRead(loop, conn);
                 return;
@@ -4573,7 +4711,10 @@ fn streamReceiveMoreChunked(loop: *eventloop.Loop, conn: *Connection) void {
         }
         const r = connRead(conn, remaining_buf);
         switch (r.status) {
-            .ok => conn.read_total += r.n,
+            .ok => {
+                conn.read_total += r.n;
+                if (g_limits.inactivity_timeouts) conn.armTimer(g_timeouts.body_secs);
+            },
             .would_block, .want_read => {
                 if (conn.ssl != null) epollWantRead(loop, conn);
                 return;
@@ -4613,6 +4754,14 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, b
 
     // Per-request metrics bookkeeping. Cheap atomics; no Python touched.
     _ = g_total_requests.fetchAdd(1, .seq_cst);
+    // v1.14: worker recycling — gunicorn's `--max-requests`. Once this
+    // worker has served its budget, start draining; the master respawns a
+    // fresh worker when `max_requests_per_worker` is set.
+    if (g_limits.max_requests_per_worker > 0 and
+        g_total_requests.load(.seq_cst) >= g_limits.max_requests_per_worker)
+    {
+        g_draining.store(true, .seq_cst);
+    }
     _ = g_in_flight.fetchAdd(1, .seq_cst);
     conn.request_in_flight = true;
     conn.bytes_sent = 0;
@@ -4674,7 +4823,7 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, b
     if (g_limits.rate_limit_per_sec > 0) {
         var rl_key: [16]u8 = undefined;
         var rl_have_key = false;
-        if (g_obs.proxy_headers) {
+        if (g_obs.proxy_headers and peerMayProxy(conn)) {
             // X-Real-IP (single IP) wins over X-Forwarded-For (chain),
             // matching the Python-side ASGI scope-build precedence.
             if (req.header("x-real-ip")) |xri| {
@@ -4729,7 +4878,9 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, b
     // subsequent `http_dispatch_push_body` calls — body streaming
     // is engaged. For fully-buffered requests this stays false (the
     // app sees the whole body in one event).
-    const start = bridge.httpDispatchStart(req, body, more_body, keep_alive, conn.allocator) orelse {
+    var client_buf: [64]u8 = undefined;
+    const client_host = peerIpString(conn, &client_buf);
+    const start = bridge.httpDispatchStart(req, body, more_body, keep_alive, client_host, 0, conn.allocator) orelse {
         sendStatus(loop, conn, 500, "Internal Server Error");
         return;
     };
@@ -4802,7 +4953,9 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, b
 fn startWebSocket(loop: *eventloop.Loop, conn: *Connection) void {
     const req = conn.parsed.?;
 
-    const opened = bridge.wsOpen(req, conn.allocator) orelse {
+    var client_buf: [64]u8 = undefined;
+    const client_host = peerIpString(conn, &client_buf);
+    const opened = bridge.wsOpen(req, client_host, 0, conn.allocator) orelse {
         sendStatus(loop, conn, 500, "Internal Server Error");
         return;
     };
@@ -5001,6 +5154,9 @@ fn doWrite(loop: *eventloop.Loop, conn: *Connection) void {
                     conn.write_pos += r.n;
                     conn.bytes_sent += r.n;
                     _ = g_total_bytes_sent.fetchAdd(r.n, .seq_cst);
+                    if (g_limits.inactivity_timeouts and conn.data == .http) {
+                        conn.armTimer(g_timeouts.write_secs);
+                    }
                 },
                 .would_block, .want_write => {
                     if (conn.ssl != null) epollWantWrite(loop, conn);
@@ -5382,7 +5538,10 @@ fn doReadWs(loop: *eventloop.Loop, conn: *Connection) void {
 /// tears down the connection. Successful return appends `payload` to
 /// the per-conn fragment buffer and tracks the original opcode.
 fn handleWsFragment(conn: *Connection, hdr: ws.Header, payload: []u8) bool {
-    const WS_FRAG_MAX: usize = 1024 * 1024; // 1 MiB cap
+    const WS_FRAG_MAX: usize = if (g_limits.ws_max_size > 0)
+        g_limits.ws_max_size
+    else
+        16 * 1024 * 1024;
     if (hdr.opcode_raw == 0) {
         // Continuation frame — must follow a start.
         if (conn.data.websocket.frag_buf == null) return false;

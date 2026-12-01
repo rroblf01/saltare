@@ -170,8 +170,8 @@ def test_metrics_path_intercept_does_not_call_user_app() -> None:
 
 
 def test_proxy_headers_disabled_keeps_client_none() -> None:
-    """Without proxy_headers, scope['client'] stays None and scope['scheme']
-    is the on-wire scheme (not what X-Forwarded-Proto says)."""
+    """Without proxy_headers, scope['client'] is the real TCP peer (never the
+    spoofable X-Forwarded-For) and scope['scheme'] is the on-wire scheme."""
     port = _free_port()
     _serve_in_background(echo_scope_app, port, proxy_headers=False)
 
@@ -186,7 +186,7 @@ def test_proxy_headers_disabled_keeps_client_none() -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["scheme"] == "http"
-    assert body["client"] == []
+    assert body["client"] == ["127.0.0.1", 0]
 
 
 def test_proxy_headers_enabled_lifts_client_and_scheme() -> None:

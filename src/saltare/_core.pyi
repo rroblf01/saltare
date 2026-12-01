@@ -56,6 +56,17 @@ def serve(
     ws_reject_log: int = ...,
     ws_pump_interval_ms: int = ...,
     http2: int = ...,
+    forwarded_allow_ips: str | None = ...,
+    ws_max_size: int = ...,
+    max_requests: int = ...,
+    respawn_workers: int = ...,
+    sd_notify: int = ...,
+    ssl_ciphers: str | None = ...,
+    ssl_min_version: str | None = ...,
+    ssl_cert_reqs: int = ...,
+    ssl_keyfile_password: str | None = ...,
+    inactivity_timeouts: int = ...,
+    h2_prior_knowledge: int = ...,
 ) -> None: ...
 
 # v1.5 compression metric counters. Atomic state lives in Zig; the
