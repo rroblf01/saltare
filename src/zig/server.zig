@@ -3226,7 +3226,18 @@ fn handleConnEvent(loop: *eventloop.Loop, conn: *Connection, ev: eventloop.Event
                 doReadHttp2(loop, conn);
             }
         },
-        .writing => if (ev.readable or ev.writable) doWrite(loop, conn),
+        // v1.14: while a request body is still streaming, readable events
+        // must keep feeding `streamReceiveMore` (via doReadHttp). Routing
+        // every readable event to doWrite here was a deadlock: dispatch
+        // leaves the connection in .writing, so the rest of the body was
+        // never read and any Content-Length above the read buffer hung.
+        .writing => {
+            if (conn.body_streaming and ev.readable) {
+                doRead(loop, conn);
+            } else if (ev.readable or ev.writable) {
+                doWrite(loop, conn);
+            }
+        },
         // v1.12: drain-and-throw-away phase after a 414/431. Only a
         // readable event matters; writability is not registered.
         .discarding => if (ev.readable) doDiscard(loop, conn),
@@ -4025,6 +4036,9 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
     // headers. Headers + status are already in flight on the Python
     // side; we just feed it more bytes.
     if (conn.body_streaming) {
+        if (conn.parsed.?.is_chunked) {
+            return streamReceiveMoreChunked(loop, conn);
+        }
         return streamReceiveMore(loop, conn);
     }
     var data = conn.read_buf.?.data;
@@ -4042,6 +4056,13 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
                 };
                 data = conn.read_buf.?.data;
                 continue;
+            }
+            // v1.14: a chunked body that fills the buffer streams out
+            // through the same ASGI path as Content-Length bodies. Before
+            // this, the wire bytes filled the buffer and the connection
+            // got a bogus 431 (or, later, a deadlock).
+            if (conn.parsed != null and conn.parsed.?.is_chunked and conn.chunk_decoded > 0) {
+                return dispatchChunkedStreaming(loop, conn);
             }
             sendStatus(loop, conn, 431, "Request Header Fields Too Large");
             return;
@@ -4234,7 +4255,8 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
 }
 
 fn dispatch(loop: *eventloop.Loop, conn: *Connection) void {
-    dispatchWithBody(loop, conn, false);
+    const body_end = conn.body_offset + conn.body_len;
+    dispatchWithBody(loop, conn, false, conn.body_offset, body_end);
 }
 
 /// v1.4 body-streaming entry point. Called from `doReadHttp` when the
@@ -4244,7 +4266,36 @@ fn dispatch(loop: *eventloop.Loop, conn: *Connection) void {
 fn dispatchStreaming(loop: *eventloop.Loop, conn: *Connection) void {
     conn.body_streaming = true;
     conn.body_streaming_consumed = conn.read_total - conn.body_offset;
-    dispatchWithBody(loop, conn, true);
+    const body_end = conn.read_total;
+    // The bytes handed to Python above are copied into a PyBytes inside
+    // httpDispatchStart, so the buffer is free to accept new body bytes.
+    // Resetting here is what keeps `streamReceiveMore` from re-pushing the
+    // request head (v1.14).
+    conn.read_total = 0;
+    dispatchWithBody(loop, conn, true, conn.body_offset, body_end);
+}
+
+/// v1.14 chunked-streaming entry point. `chunk_decoded` bytes of the body
+/// have been decoded in place at `data[body_offset..]`; the unconsumed wire
+/// tail (framing included) follows them. Hand the decoded prefix to Python,
+/// stash the tail at its end, and let `streamReceiveMoreChunked` keep
+/// decoding as more wire bytes arrive.
+fn dispatchChunkedStreaming(loop: *eventloop.Loop, conn: *Connection) void {
+    const data = conn.read_buf.?.data;
+    const body_start = conn.body_offset;
+    const body_end = body_start + conn.chunk_decoded;
+    const tail_start = body_start + conn.chunk_consumed;
+    const tail_len = conn.read_total - tail_start;
+    // decoded <= consumed, so moving the tail up to `body_end` is a
+    // forward copy into a region the decoded bytes do not occupy.
+    std.mem.copyForwards(u8, data[body_end..][0..tail_len], data[tail_start..conn.read_total]);
+    conn.read_total = body_end + tail_len;
+    conn.body_offset = body_end;
+    conn.body_streaming = true;
+    conn.body_streaming_consumed = conn.chunk_decoded;
+    conn.chunk_consumed = 0;
+    conn.chunk_decoded = 0;
+    dispatchWithBody(loop, conn, true, body_start, body_end);
 }
 
 /// Push subsequent body bytes into the running ASGI task. Called by
@@ -4381,7 +4432,135 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
     }
 }
 
-fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool) void {
+/// v1.14: chunked counterpart of `streamReceiveMore`. The wire framing is
+/// decoded in place as bytes arrive; decoded bytes are pushed to the running
+/// ASGI task and the unconsumed tail is compacted to the buffer head so a
+/// body of any size fits through a fixed-size read buffer.
+fn streamReceiveMoreChunked(loop: *eventloop.Loop, conn: *Connection) void {
+    const data = conn.read_buf.?.data;
+
+    // `dispatchChunkedStreaming` stashes the unconsumed wire tail at
+    // `body_offset`; move it to the front now that Python owns the decoded
+    // prefix. This runs on the next read, so the connection is guaranteed
+    // alive (unlike immediately after httpDispatchStart).
+    if (conn.body_offset > 0) {
+        const tail_len = conn.read_total - conn.body_offset;
+        std.mem.copyForwards(u8, data[0..tail_len], data[conn.body_offset..conn.read_total]);
+        conn.read_total = tail_len;
+        conn.body_offset = 0;
+    }
+
+    while (true) {
+        const result = http.decodeChunkedInPlace(
+            data,
+            conn.read_total,
+            &conn.chunk_state,
+            &conn.chunk_consumed,
+            &conn.chunk_decoded,
+        );
+        if (result == .invalid) {
+            std.log.warn("chunked stream decode failed", .{});
+            sendStatus(loop, conn, 400, "Bad Request");
+            return;
+        }
+
+        if (conn.chunk_decoded > 0) {
+            const chunk = data[0..conn.chunk_decoded];
+            const next_consumed = conn.body_streaming_consumed + chunk.len;
+            const more_body = result != .done;
+            const tick = bridge.httpDispatchPushBody(conn.dispatch_handle, chunk, more_body, conn.allocator) orelse {
+                loop.remove(conn.fd);
+                conn.destroy();
+                return;
+            };
+            conn.body_streaming_consumed = next_consumed;
+            if (g_limits.max_request_body > 0 and
+                conn.body_streaming_consumed > g_limits.max_request_body)
+            {
+                if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
+                return sendStatus(loop, conn, 413, "Content Too Large");
+            }
+            if (tick.chunks.len > 0) {
+                if (conn.write_buf.len > 0) conn.allocator.free(conn.write_buf);
+                conn.write_buf = tick.chunks;
+                conn.write_pos = 0;
+                conn.dispatch_active = !tick.done;
+                conn.state = .writing;
+                conn.body_streaming = false;
+                conn.armTimer(g_timeouts.write_secs);
+                loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                    return;
+                };
+                doWrite(loop, conn);
+                return;
+            }
+            if (!more_body) {
+                conn.body_len = conn.body_streaming_consumed;
+                conn.body_streaming = false;
+                conn.state = .writing;
+                conn.armTimer(g_timeouts.write_secs);
+                loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                    return;
+                };
+                doWrite(loop, conn);
+                return;
+            }
+        }
+
+        // Keep the unconsumed wire bytes, drop the decoded prefix.
+        const tail_len = conn.read_total - conn.chunk_consumed;
+        std.mem.copyForwards(u8, data[0..tail_len], data[conn.chunk_consumed..conn.read_total]);
+        conn.read_total = tail_len;
+        conn.chunk_consumed = 0;
+        conn.chunk_decoded = 0;
+
+        if (result == .done) {
+            // The final `0\r\n\r\n` carried no data of its own.
+            conn.body_len = conn.body_streaming_consumed;
+            conn.body_streaming = false;
+            conn.state = .writing;
+            conn.armTimer(g_timeouts.write_secs);
+            loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                loop.remove(conn.fd);
+                conn.destroy();
+                return;
+            };
+            doWrite(loop, conn);
+            return;
+        }
+
+        const remaining_buf = data[conn.read_total..];
+        if (remaining_buf.len == 0) {
+            // A chunk header that does not fit the buffer cannot make
+            // progress; the declared chunk size is malformed for us.
+            sendStatus(loop, conn, 400, "Bad Request");
+            return;
+        }
+        const r = connRead(conn, remaining_buf);
+        switch (r.status) {
+            .ok => conn.read_total += r.n,
+            .would_block, .want_read => {
+                if (conn.ssl != null) epollWantRead(loop, conn);
+                return;
+            },
+            .want_write => {
+                epollWantWrite(loop, conn);
+                return;
+            },
+            .closed, .fatal => {
+                loop.remove(conn.fd);
+                conn.destroy();
+                return;
+            },
+        }
+    }
+}
+
+fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, body_start: usize, body_end: usize) void {
     const req = conn.parsed.?;
 
     // RFC 7230 §5.4: HTTP/1.1 requests MUST carry a non-empty Host
@@ -4497,8 +4676,7 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool) v
     // For fully-buffered requests, body slice is `[body_offset,
     // body_offset+body_len)`. For streaming, only what we've already
     // received: `[body_offset, read_total)`.
-    const body_end = if (more_body) conn.read_total else conn.body_offset + conn.body_len;
-    const body = data[conn.body_offset..body_end];
+    const body = data[body_start..body_end];
     var keep_alive = req.wantsKeepAlive();
     // Recycle the connection once we've served `max_keepalive_requests` on
     // it. Forces this response's `Connection: close` and bypasses the
@@ -5585,11 +5763,21 @@ fn tryParsePipelined(loop: *eventloop.Loop, conn: *Connection) void {
                     conn.body_offset = reparsed.body_offset;
                     conn.body_len = reparsed.content_length orelse 0;
                 } else {
-                    sendStatus(loop, conn, 413, "Content Too Large");
+                    // v1.14: the body exceeds every buffer tier, so stream
+                    // it instead of rejecting it. This is the pipelined
+                    // counterpart of the same branch in doReadHttp.
+                    if (wantsExpectContinue(conn.parsed.?)) {
+                        if (!sendContinue(conn)) {
+                            loop.remove(conn.fd);
+                            conn.destroy();
+                            return;
+                        }
+                    }
+                    dispatchStreaming(loop, conn);
                     return;
                 }
             }
-            if (wantsExpectContinue(req)) {
+            if (wantsExpectContinue(conn.parsed.?)) {
                 if (!sendContinue(conn)) {
                     loop.remove(conn.fd);
                     conn.destroy();
