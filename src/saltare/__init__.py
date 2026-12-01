@@ -160,6 +160,7 @@ def run(
     inactivity_timeouts: bool = True,
     h2_prior_knowledge: bool = False,
     listen_fd: int = -1,
+    ssl_sni_certs: list[tuple[str, str, str]] | None = None,
 ) -> None:
     """Run an ASGI application under saltare.
 
@@ -381,6 +382,20 @@ def run(
         cpu = _os.cpu_count() or 1
         workers = min(cpu, 4)
 
+    # v1.15 SNI certificates: the Zig side wants one `z` string rather than
+    # a tuple, so pack `host|cert|key` entries with `;`.
+    _sni_csv = None
+    if ssl_sni_certs:
+        entries: list[str] = []
+        for sni_host, sni_cert, sni_key in ssl_sni_certs:
+            for part in (sni_host, sni_cert, sni_key):
+                if not part or "|" in part or ";" in part:
+                    raise ValueError(
+                        "ssl_sni_certs entries cannot be empty or contain '|' / ';'"
+                    )
+            entries.append(f"{sni_host}|{sni_cert}|{sni_key}")
+        _sni_csv = ";".join(entries)
+
     _core.serve(
         app,
         host,
@@ -452,4 +467,5 @@ def run(
         int(bool(inactivity_timeouts)),
         int(bool(h2_prior_knowledge)),
         int(listen_fd),
+        _sni_csv,
     )

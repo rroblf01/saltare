@@ -157,7 +157,7 @@ Local time. Drops the v0.15 JSON shape — easier to grep / awk. The format is p
 
 ## Status
 
-> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 547 tests pass.**
+> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 549 tests pass.**
 
 > Earlier release history is in [CHANGELOG.md](CHANGELOG.md), which records each
 > version's decisions — including what was deliberately *not* built and the
@@ -363,7 +363,10 @@ These exercise the v1.2.2 streaming backpressure (large-response) and the per-co
 
 ### Still open after v1.12
 
-- **HTTP/2 stream multiplexing.** v1.11 made the HTTP/2 wire real but still serial: one dispatch in flight per connection. Concurrent streams are the next piece of real work there.
+- **HTTP/2 stream multiplexing.** v1.15 removed the serial limitation:
+  concurrent streams each get their own dispatch handle and response
+  transcoder, and per-stream `WINDOW_UPDATE` / `RST_STREAM` are handled
+  independently.
 - **kTLS on macOS**, and any `PR_SET_PDEATHSIG` equivalent (kqueue `EVFILT_PROC` on the parent pid). Both declined in v1.12 with reasoning in [CHANGELOG.md](CHANGELOG.md); revisit if macOS multi-worker becomes a deployment target rather than a developer-machine one.
 - **x86_64 macOS wheels** — declined; Rosetta on an arm64 runner, for negligible demand.
 - **Benchmarks on macOS** — `benchmarks/` reads `/proc`, which does not exist on Darwin. Would need a Mach-based sampler.
@@ -996,6 +999,7 @@ TLS (lazy-loaded — system libssl needed only when these are passed)
   --ssl-ciphers LIST            OpenSSL cipher list
   --ssl-min-version VERSION     tls1.2 (default) or tls1.3
   --ssl-keyfile-password PASS   password for an encrypted key (prefer SALTARE_SSL_KEY_PASSWORD)
+  --ssl-sni-cert HOST,CERT,KEY  extra certificate selected by SNI (repeatable)
   --tls-session-cache-size N    OpenSSL session cache size (0 = disabled)
 
 Timeouts (seconds)

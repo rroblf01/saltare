@@ -146,3 +146,57 @@ def test_h2_prior_knowledge() -> None:
 
     assert status == 200
     assert body == b"2"
+
+
+def test_h2_two_streams_multiplexed() -> None:
+    """Two concurrent streams on one connection must both complete.
+
+    Before v1.15 the connection stored a single dispatch handle/transcoder,
+    so the second HEADERS overwrote the first and one response was lost.
+    """
+    h2_conn_mod = pytest.importorskip("h2.connection")
+    import h2.config
+    import h2.events
+
+    port = _free_port()
+    _serve(port, _scope_app, h2_prior_knowledge=True)
+
+    conn = h2_conn_mod.H2Connection(
+        config=h2.config.H2Configuration(client_side=True)
+    )
+    conn.initiate_connection()
+    conn.send_headers(1, [
+        (":method", "GET"), (":authority", "localhost"),
+        (":scheme", "http"), (":path", "/one"),
+    ], end_stream=True)
+    conn.send_headers(3, [
+        (":method", "GET"), (":authority", "localhost"),
+        (":scheme", "http"), (":path", "/three"),
+    ], end_stream=True)
+
+    statuses: dict[int, int] = {}
+    bodies: dict[int, bytes] = {}
+    ended: set[int] = set()
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(conn.data_to_send())
+        deadline = time.monotonic() + 5.0
+        while len(ended) < 2 and time.monotonic() < deadline:
+            data = sock.recv(65535)
+            if not data:
+                break
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    for k, v in ev.headers:
+                        if k in (b":status", ":status"):
+                            statuses[ev.stream_id] = int(v)
+                elif isinstance(ev, h2.events.DataReceived):
+                    bodies[ev.stream_id] = bodies.get(ev.stream_id, b"") + ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id
+                    )
+                elif isinstance(ev, h2.events.StreamEnded):
+                    ended.add(ev.stream_id)
+            sock.sendall(conn.data_to_send())
+
+    assert statuses == {1: 200, 3: 200}
+    assert bodies == {1: b"2", 3: b"2"}

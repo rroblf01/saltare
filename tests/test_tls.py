@@ -61,6 +61,27 @@ def _generate_self_signed(tmp_path: Path) -> tuple[str, str]:
     return str(cert), str(key)
 
 
+def _generate_named(tmp_path: Path, name: str) -> tuple[str, str]:
+    cert = tmp_path / f"{name}.pem"
+    key = tmp_path / f"{name}.key.pem"
+    subprocess.check_call(
+        [
+            "openssl", "req", "-x509",
+            "-newkey", "rsa:2048",
+            "-sha256",
+            "-days", "1",
+            "-nodes",
+            "-keyout", str(key),
+            "-out", str(cert),
+            "-subj", f"/CN={name}",
+            "-addext", f"subjectAltName=DNS:{name}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return str(cert), str(key)
+
+
 def _serve_tls_in_background(app: Any, port: int, cert: str, key: str) -> None:
     from saltare import run
 
@@ -156,3 +177,50 @@ def test_certfile_without_keyfile_rejected() -> None:
 
     with pytest.raises(ValueError, match="ssl_certfile and ssl_keyfile"):
         run(echo_app, host="127.0.0.1", port=_free_port(), ssl_certfile="/tmp/x")
+
+
+def test_sni_selects_the_matching_certificate(tmp_path: Path) -> None:
+    """v1.15: --ssl-sni-cert serves a different cert per SNI hostname."""
+    import hashlib
+    from saltare import run
+
+    cert_a, key_a = _generate_named(tmp_path, "a.local")
+    cert_b, key_b = _generate_named(tmp_path, "b.local")
+    port = _free_port()
+    threading.Thread(
+        target=run,
+        args=(echo_app,),
+        kwargs={
+            "host": "127.0.0.1",
+            "port": port,
+            "ssl_certfile": cert_a,
+            "ssl_keyfile": key_a,
+            "ssl_sni_certs": [("b.local", cert_b, key_b)],
+        },
+        daemon=True,
+    ).start()
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5) as raw:
+                with ctx.wrap_socket(raw, server_hostname="a.local"):
+                    break
+        except (ConnectionRefusedError, socket.timeout, ssl.SSLError, OSError):
+            time.sleep(0.1)
+    else:
+        pytest.fail("SNI server never became ready")
+
+    def sha(path: str) -> str:
+        der = ssl.PEM_cert_to_DER_cert(Path(path).read_text())
+        return hashlib.sha256(der).hexdigest()
+
+    assert sha(cert_a) != sha(cert_b)
+    for name, expected in (("a.local", cert_a), ("b.local", cert_b), ("other.local", cert_a)):
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+            with ctx.wrap_socket(raw, server_hostname=name) as tls:
+                got = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+        assert got == sha(expected), name

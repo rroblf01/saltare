@@ -2263,6 +2263,20 @@ const WsState = struct {
     close_sent: ?u16 = null,
 };
 
+/// v1.15: one concurrent HTTP/2 stream. The Python dispatcher keys each
+/// stream's `_HttpState` by `handle`, so multiple streams on one connection
+/// are just multiple handles; the transcoder serialises each stream's
+/// HTTP/1.1-shaped response into its own HEADERS/DATA frames.
+const H2Stream = struct {
+    id: u31,
+    handle: c_long,
+    tc: *h2_response.Transcoder,
+    active: bool,
+    response_status: u16 = 0,
+    request_start_ns: i64 = 0,
+    request_in_flight: bool = true,
+};
+
 const Connection = struct {
     fd: c_int,
     state: ConnState,
@@ -2414,6 +2428,9 @@ const Connection = struct {
     /// completes (so the next stream on this connection gets a fresh one).
     /// Null for HTTP/1.1 connections and between H2 streams.
     h2_resp: ?*h2_response.Transcoder,
+    /// v1.15: concurrent HTTP/2 streams keyed by stream id. Null until the
+    /// first HEADERS frame (so HTTP/1.1 connections pay one pointer).
+    h2_streams: ?*std.AutoHashMap(u31, *H2Stream),
 
     fn create(
         allocator: std.mem.Allocator,
@@ -2464,6 +2481,7 @@ const Connection = struct {
             .h2_conn = null,
             .h2_upgrade_pending = false,
             .h2_resp = null,
+            .h2_streams = null,
         };
         return conn;
     }
@@ -2546,6 +2564,21 @@ const Connection = struct {
             tc.deinit();
             self.allocator.destroy(tc);
             self.h2_resp = null;
+        }
+        // v1.15: concurrent HTTP/2 streams. Abort every live dispatch and
+        // free its transcoder before the map itself goes away.
+        if (self.h2_streams) |map| {
+            var it = map.valueIterator();
+            while (it.next()) |st_ptr| {
+                const st = st_ptr.*;
+                if (st.active) _ = bridge.httpDispatchAbort(st.handle);
+                st.tc.deinit();
+                self.allocator.destroy(st.tc);
+                self.allocator.destroy(st);
+            }
+            map.deinit();
+            self.allocator.destroy(map);
+            self.h2_streams = null;
         }
         if (self.ssl) |s| tls.freeSsl(s);
         if (self.read_buf) |b| self.pool.release(b, monoNs());
@@ -3107,7 +3140,17 @@ fn drainStalled(loop: *eventloop.Loop) void {
         unlinkStalled(conn);
         // The Task may have produced wire bytes; harvest them. If it's
         // still parked, doWrite's stall path will re-link us.
-        if (conn.dispatch_active and conn.dispatch_handle != 0) {
+        if (conn.state == .http2) {
+            if (h2AnyActive(conn) or h2AnyBlocked(conn) or conn.write_pos < conn.write_buf.len) {
+                loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                    node = next;
+                    continue;
+                };
+                doWrite(loop, conn);
+            }
+        } else if (conn.dispatch_active and conn.dispatch_handle != 0) {
             // Switch back to WANT_WRITE; doWrite will drain + try writing.
             // If there's nothing to write yet and the Task is still
             // parked, doWrite re-stalls (re-links + flips back to
@@ -3743,6 +3786,242 @@ fn wantsExpectContinue(req: http.Request) bool {
 // HTTP/2 Support (v1.9)
 // ===================================================================
 
+fn h2Map(conn: *Connection) !*std.AutoHashMap(u31, *H2Stream) {
+    if (conn.h2_streams) |m| return m;
+    const m = try conn.allocator.create(std.AutoHashMap(u31, *H2Stream));
+    m.* = std.AutoHashMap(u31, *H2Stream).init(conn.allocator);
+    conn.h2_streams = m;
+    return m;
+}
+
+fn h2RemoveStream(conn: *Connection, id: u31, abort_dispatch: bool) void {
+    const map = conn.h2_streams orelse return;
+    const entry = map.fetchRemove(id) orelse return;
+    const st = entry.value;
+    if (abort_dispatch and st.active and st.handle != 0) {
+        _ = bridge.httpDispatchAbort(st.handle);
+    }
+    if (st.request_in_flight) {
+        _ = g_in_flight.fetchSub(1, .seq_cst);
+        st.request_in_flight = false;
+    }
+    if (st.response_status != 0) updateStatusCounters(st.response_status);
+    st.tc.deinit();
+    conn.allocator.destroy(st.tc);
+    conn.allocator.destroy(st);
+}
+
+fn h2TranscodeStream(
+    conn: *Connection,
+    st: *H2Stream,
+    chunks: []const u8,
+    done: bool,
+) bool {
+    if (chunks.len == 0 and !done) return true;
+    if (chunks.len > 0 and st.response_status == 0) {
+        st.response_status = parseStatus(chunks);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(conn.allocator);
+    if (chunks.len > 0) st.tc.feed(chunks, &out) catch return false;
+    if (done) st.tc.finish(&out) catch return false;
+    if (out.items.len > 0 and !appendWriteBuf(conn, out.items)) return false;
+    st.active = !done;
+    if (done) st.handle = 0;
+    return true;
+}
+
+fn h2StartStream(loop: *eventloop.Loop, conn: *Connection, result: h2.FrameResult) void {
+    const headers = result.headers orelse return;
+    var scheme: []const u8 = "https";
+    var method: []const u8 = "";
+    var path: []const u8 = "/";
+    for (headers.items) |hdr| {
+        if (std.mem.eql(u8, hdr.name, ":method")) method = hdr.value;
+        if (std.mem.eql(u8, hdr.name, ":path")) path = hdr.value;
+        if (std.mem.eql(u8, hdr.name, ":scheme")) scheme = hdr.value;
+    }
+
+    const start = bridge.http2DispatchStart(
+        result.stream_id,
+        headers.items,
+        scheme,
+        method,
+        path,
+        null,
+        !result.end_stream,
+        conn.allocator,
+    ) orelse {
+        // Dispatch start failed: refuse just this stream.
+        if (conn.h2_conn) |h2c| {
+            const rst = h2c.buildRstStream(result.stream_id, h2.HTTP2_ERROR_PROTOCOL_ERROR) catch return;
+            _ = connWrite(conn, rst);
+            conn.allocator.free(rst);
+        }
+        return;
+    };
+
+    const map = h2Map(conn) catch {
+        if (!start.done) _ = bridge.httpDispatchAbort(start.handle);
+        if (start.chunks.len > 0) conn.allocator.free(start.chunks);
+        return;
+    };
+    const st = conn.allocator.create(H2Stream) catch {
+        if (!start.done) _ = bridge.httpDispatchAbort(start.handle);
+        if (start.chunks.len > 0) conn.allocator.free(start.chunks);
+        return;
+    };
+    const tc = conn.allocator.create(h2_response.Transcoder) catch {
+        conn.allocator.destroy(st);
+        if (!start.done) _ = bridge.httpDispatchAbort(start.handle);
+        if (start.chunks.len > 0) conn.allocator.free(start.chunks);
+        return;
+    };
+    tc.* = h2_response.Transcoder.init(
+        conn.allocator,
+        result.stream_id,
+        conn.h2_conn.?.settings.max_frame_size,
+        conn.h2_conn.?.peer_initial_window,
+        &conn.h2_conn.?.send_conn_window,
+    );
+    st.* = .{
+        .id = result.stream_id,
+        .handle = start.handle,
+        .tc = tc,
+        .active = !start.done,
+        .request_start_ns = if (g_obs.access_log or g_obs.latency_histogram) monoNs() else 0,
+    };
+    map.put(result.stream_id, st) catch {
+        tc.deinit();
+        conn.allocator.destroy(tc);
+        conn.allocator.destroy(st);
+        if (!start.done) _ = bridge.httpDispatchAbort(start.handle);
+        if (start.chunks.len > 0) conn.allocator.free(start.chunks);
+        return;
+    };
+
+    _ = g_total_requests.fetchAdd(1, .seq_cst);
+    _ = g_in_flight.fetchAdd(1, .seq_cst);
+    if (g_limits.max_requests_per_worker > 0 and
+        g_total_requests.load(.seq_cst) >= g_limits.max_requests_per_worker)
+    {
+        g_draining.store(true, .seq_cst);
+    }
+
+    var ok = true;
+    if (start.chunks.len > 0) {
+        ok = h2TranscodeStream(conn, st, start.chunks, start.done);
+        conn.allocator.free(start.chunks);
+    } else if (start.done) {
+        // No response and no task left: nothing to send.
+        ok = false;
+    }
+    if (!ok or (!st.active and st.tc.isDone())) {
+        h2RemoveStream(conn, result.stream_id, false);
+        return;
+    }
+    if (st.active or conn.write_pos < conn.write_buf.len) {
+        loop.modify(conn.fd, @ptrCast(conn), false, true) catch {};
+    }
+}
+
+fn h2PushData(conn: *Connection, result: h2.FrameResult) void {
+    const data_chunk = result.data orelse return;
+    const map = conn.h2_streams orelse return;
+    const st = map.get(result.stream_id) orelse return;
+    if (st.handle == 0) return;
+    const tick = bridge.http2DispatchPushBody(
+        st.handle,
+        data_chunk,
+        !result.end_stream,
+        conn.allocator,
+    ) orelse {
+        h2RemoveStream(conn, result.stream_id, true);
+        return;
+    };
+    var ok = true;
+    if (tick.chunks.len > 0 or tick.done) {
+        ok = h2TranscodeStream(conn, st, tick.chunks, tick.done);
+    }
+    if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
+    if (!ok) {
+        h2RemoveStream(conn, result.stream_id, false);
+        return;
+    }
+    if (!st.active and st.tc.isDone()) {
+        h2RemoveStream(conn, result.stream_id, false);
+    }
+}
+
+fn h2AnyActive(conn: *Connection) bool {
+    const map = conn.h2_streams orelse return false;
+    var it = map.valueIterator();
+    while (it.next()) |st| if (st.*.active) return true;
+    return false;
+}
+
+fn h2AnyBlocked(conn: *Connection) bool {
+    const map = conn.h2_streams orelse return false;
+    var it = map.valueIterator();
+    while (it.next()) |st| {
+        if (!st.*.active and !st.*.tc.isDone()) return true;
+    }
+    return false;
+}
+
+/// Drain every active stream's dispatcher and transcode whatever it produced.
+/// Returns true when bytes were appended to `conn.write_buf`.
+fn h2DrainStreams(conn: *Connection) bool {
+    const map = conn.h2_streams orelse return false;
+    var wrote = false;
+    var to_remove: std.ArrayList(u31) = .empty;
+    defer to_remove.deinit(conn.allocator);
+
+    var it = map.valueIterator();
+    while (it.next()) |stp| {
+        const st = stp.*;
+        if (st.active and st.handle != 0) {
+            const maybe = bridge.http2DispatchDrain(st.handle, conn.allocator);
+            if (maybe) |tick| {
+                var ok = true;
+                if (tick.chunks.len > 0 or tick.done) {
+                    ok = h2TranscodeStream(conn, st, tick.chunks, tick.done);
+                }
+                if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
+                if (tick.chunks.len > 0 or tick.done) wrote = true;
+                if (!ok) {
+                    to_remove.append(conn.allocator, st.id) catch {};
+                    continue;
+                }
+            } else {
+                to_remove.append(conn.allocator, st.id) catch {};
+                continue;
+            }
+        }
+        // Resume a stream whose body was held behind the peer's window.
+        if (!st.active and !st.tc.isDone()) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(conn.allocator);
+            st.tc.pumpInto(&out) catch {
+                to_remove.append(conn.allocator, st.id) catch {};
+                continue;
+            };
+            if (out.items.len > 0) {
+                if (!appendWriteBuf(conn, out.items)) {
+                    to_remove.append(conn.allocator, st.id) catch {};
+                    continue;
+                }
+                wrote = true;
+            }
+        }
+        if (!st.active and st.tc.isDone()) {
+            to_remove.append(conn.allocator, st.id) catch {};
+        }
+    }
+    for (to_remove.items) |id| h2RemoveStream(conn, id, false);
+    return wrote;
+}
+
 fn initHttp2Conn(loop: *eventloop.Loop, conn: *Connection) void {
     if (conn.h2_conn == null) {
         conn.h2_conn = conn.allocator.create(h2.Connection) catch {
@@ -3958,164 +4237,29 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
             _ = connWrite(conn, rst);
             conn.allocator.free(rst);
         }
-        if (result.headers) |headers| {
-            var hdrs = headers;
-            // v1.12 (macOS): exits below destroy conn (dispatch failure,
-            // sendStatus→doWrite paths) before this block returns — the
-            // defer must not read conn.allocator from freed memory.
-            const alloc = conn.allocator;
-            defer hdrs.deinit(alloc);
-            _ = h2c.streams.get(result.stream_id);
-            var scheme: []const u8 = "https";
-            var method: []const u8 = "";
-            var path: []const u8 = "/";
-            for (headers.items) |hdr| {
-                if (std.mem.eql(u8, hdr.name, ":method")) method = hdr.value;
-                if (std.mem.eql(u8, hdr.name, ":path")) path = hdr.value;
-                if (std.mem.eql(u8, hdr.name, ":scheme")) scheme = hdr.value;
-            }
-            const start = bridge.http2DispatchStart(
-                result.stream_id,
-                headers.items,
-                scheme,
-                method,
-                path,
-                null, // initial body is null
-                !result.end_stream, // more_body: DATA frames follow unless END_STREAM
-                conn.allocator,
-            ) orelse {
-                // If dispatch fails, tear down the connection for now.
-                // In a full H2 implementation, we'd send a RST_STREAM.
-                loop.remove(conn.fd);
-                conn.destroy();
-                return;
-            };
-
-            conn.dispatch_handle = start.handle;
-            conn.dispatch_active = !start.done;
-            conn.request_in_flight = true;
-            _ = g_total_requests.fetchAdd(1, .seq_cst);
-    // v1.14: worker recycling — gunicorn's `--max-requests`. Once this
-    // worker has served its budget, start draining; the master respawns a
-    // fresh worker when `max_requests_per_worker` is set.
-    if (g_limits.max_requests_per_worker > 0 and
-        g_total_requests.load(.seq_cst) >= g_limits.max_requests_per_worker)
-    {
-        g_draining.store(true, .seq_cst);
-    }
-            _ = g_in_flight.fetchAdd(1, .seq_cst);
-            conn.response_status = 0;
-            conn.bytes_sent = 0;
-            conn.request_start_ns = if (g_obs.access_log or g_obs.latency_histogram) monoNs() else 0;
-
-            // Set up the per-stream HTTP/1.1→HTTP/2 response transcoder. The
-            // dispatcher hands us HTTP/1.1-shaped bytes; the transcoder reframes
-            // them as HEADERS + DATA. Sized to the peer's advertised max frame.
-            const tc = conn.allocator.create(h2_response.Transcoder) catch {
-                loop.remove(conn.fd);
-                conn.destroy();
-                return;
-            };
-            tc.* = h2_response.Transcoder.init(
-                conn.allocator,
-                result.stream_id,
-                h2c.settings.max_frame_size,
-                h2c.peer_initial_window,
-                &h2c.send_conn_window,
-            );
-            conn.h2_resp = tc;
-
-            conn.write_pos = 0;
-            if (start.chunks.len > 0) {
-                // The status line lives in the HTTP/1.1 bytes — read it for
-                // metrics/access-log before transcoding consumes them.
-                if (conn.response_status == 0) {
-                    conn.response_status = parseStatus(start.chunks);
-                }
-                const ok = h2Transcode(conn, start.chunks, start.done);
-                conn.allocator.free(start.chunks);
-                if (!ok) {
-                    loop.remove(conn.fd);
-                    conn.destroy();
-                    return;
-                }
-            }
-            // Drive the write path whenever we have frames queued OR the
-            // dispatch is still streaming (the common case: the app runs
-            // asynchronously, so `start` returns no bytes yet and the response
-            // is harvested by doWrite's drain loop / the global pump). Without
-            // this, an async response would never be flushed.
-            if (conn.dispatch_active or conn.write_pos < conn.write_buf.len) {
-                loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
-                    conn.destroy();
-                    return;
-                };
-            } else {
-                // No bytes and not active — nothing to send (e.g. immediate
-                // abort with an empty body).
-                conn.dispatch_active = false;
-                conn.dispatch_handle = 0;
-            }
+        if (result.headers != null) {
+            var hdrs = result.headers.?;
+            defer hdrs.deinit(conn.allocator);
+            h2StartStream(loop, conn, result);
         }
-        if (result.data) |data_chunk| {
-            if (conn.dispatch_active and conn.dispatch_handle != 0) {
-                const tick = bridge.http2DispatchPushBody(
-                    conn.dispatch_handle,
-                    data_chunk,
-                    !result.end_stream,
-                    conn.allocator,
-                ) orelse {
-                    loop.remove(conn.fd);
-                    conn.destroy();
-                    return;
-                };
-                // Transcode the dispatcher's HTTP/1.1 bytes into H2 frames. When
-                // a request carries a body, the app's response (status + headers
-                // + body) can first appear here rather than in `start.chunks`;
-                // the transcoder is stateful across feeds so it handles either.
-                const ok = h2Transcode(conn, tick.chunks, tick.done);
-                if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
-                if (!ok) {
-                    loop.remove(conn.fd);
-                    conn.destroy();
-                    return;
-                }
-                if (conn.write_pos < conn.write_buf.len) {
-                    loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
-                        conn.destroy();
-                        return;
-                    };
-                }
-                conn.dispatch_active = !tick.done;
-                if (tick.done) {
-                    conn.dispatch_handle = 0;
-                }
-            }
+        if (result.data != null) {
+            h2PushData(conn, result);
         }
         if (result.window_update) {
-            // The peer grew a send window. Stream-level updates apply to the
-            // active response transcoder; the connection-level update was
-            // already applied to h2c.send_conn_window. Either way, resume
-            // sending any body that was held behind flow control.
-            if (conn.h2_resp) |tc| {
-                if (result.wu_stream != 0 and result.wu_stream == tc.stream_id) {
-                    tc.addStreamWindow(result.wu_increment);
-                }
-                if (!h2PumpResume(conn)) {
-                    loop.remove(conn.fd);
-                    conn.destroy();
-                    return;
-                }
-                if (conn.write_pos < conn.write_buf.len) {
-                    loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
-                        conn.destroy();
-                        return;
-                    };
+            if (result.wu_stream != 0) {
+                if (conn.h2_streams) |map| {
+                    if (map.get(result.wu_stream)) |st| {
+                        st.tc.addStreamWindow(result.wu_increment);
+                    }
                 }
             }
+            _ = h2DrainStreams(conn);
         }
         if (result.stream_closed > 0) {
-            _ = h2c.streams.remove(result.stream_closed);
+            h2RemoveStream(conn, result.stream_closed, true);
+        }
+        if (result.rst_stream != 0) {
+            h2RemoveStream(conn, result.rst_stream, true);
         }
         if (result.goaway) {
             loop.remove(conn.fd);
@@ -4131,6 +4275,18 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
         conn.read_total = leftover;
     } else {
         conn.read_total = 0;
+    }
+
+    // v1.15: new HEADERS / DATA / WINDOW_UPDATE may have started or advanced
+    // streams. Flush their frames and let doWrite park on read when the
+    // remaining work is waiting on the asyncio pump or flow control.
+    if (h2AnyActive(conn) or conn.write_pos < conn.write_buf.len) {
+        loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+            loop.remove(conn.fd);
+            conn.destroy();
+            return;
+        };
+        doWrite(loop, conn);
     }
 }
 
@@ -5215,6 +5371,37 @@ fn doWrite(loop: *eventloop.Loop, conn: *Connection) void {
 
         if (conn.data == .websocket) {
             wsAfterWrite(loop, conn);
+            return;
+        }
+
+        // v1.15: HTTP/2 multiplexing. Each connection can have several
+        // concurrent dispatches; drain them all and append their frames to
+        // the shared write buffer. A stream parked on flow control keeps its
+        // transcoder until the peer's WINDOW_UPDATE.
+        if (conn.state == .http2) {
+            _ = h2DrainStreams(conn);
+            if (conn.write_pos < conn.write_buf.len) continue;
+            if (h2AnyActive(conn)) {
+                linkStalled(conn);
+                loop.modify(conn.fd, @ptrCast(conn), true, false) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                };
+                return;
+            }
+            if (h2AnyBlocked(conn)) {
+                loop.modify(conn.fd, @ptrCast(conn), true, false) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                };
+                return;
+            }
+            // No live streams: keep the connection open for the next one.
+            conn.armTimer(g_timeouts.keep_alive_secs);
+            loop.modify(conn.fd, @ptrCast(conn), true, false) catch {
+                loop.remove(conn.fd);
+                conn.destroy();
+            };
             return;
         }
 

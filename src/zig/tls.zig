@@ -58,6 +58,12 @@ const Funcs = struct {
     // offer via this callback. Setting only the protos list on a server has no
     // effect — which is why h2 never negotiated before v1.11.
     SSL_CTX_set_alpn_select_cb: *const fn (*Ctx, AlpnSelectCb, ?*anyopaque) callconv(.c) void,
+    // v1.15 SNI (multi-certificate). `SSL_CTX_callback_ctrl` installs the
+    // servername callback (cmd 53); `SSL_CTX_ctrl` with cmd 54 attaches the
+    // arg. `SSL_set_SSL_CTX` swaps the connection onto the matched context.
+    SSL_CTX_callback_ctrl: *const fn (*Ctx, c_int, ?*const anyopaque) callconv(.c) c_long,
+    SSL_set_SSL_CTX: *const fn (*Ssl, *Ctx) callconv(.c) ?*Ctx,
+    SSL_get_servername: *const fn (*Ssl, c_int) callconv(.c) [*c]const u8,
     SSL_new: *const fn (*Ctx) callconv(.c) ?*Ssl,
     SSL_free: *const fn (*Ssl) callconv(.c) void,
     SSL_set_fd: *const fn (*Ssl, c_int) callconv(.c) c_int,
@@ -87,6 +93,34 @@ pub const AlpnSelectCb = *const fn (
 
 const SSL_TLSEXT_ERR_OK: c_int = 0;
 const SSL_TLSEXT_ERR_NOACK: c_int = 3;
+const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
+const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG: c_int = 54;
+const TLSEXT_NAMETYPE_host_name: c_int = 0;
+
+const SniEntry = struct { host: []const u8, ctx: *Ctx };
+const SniConfig = struct { entries: []SniEntry };
+
+/// SNI callback: pick the per-host context for the handshake. Unknown names
+/// keep the default certificate (NOACK), which is what browsers expect.
+fn sniSelect(
+    ssl: *Ssl,
+    ad: [*c]c_int,
+    arg: ?*anyopaque,
+) callconv(.c) c_int {
+    _ = ad;
+    const cfg: *SniConfig = @ptrCast(@alignCast(arg orelse return SSL_TLSEXT_ERR_NOACK));
+    const f = funcs orelse return SSL_TLSEXT_ERR_NOACK;
+    const name_ptr = f.SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (name_ptr == null) return SSL_TLSEXT_ERR_NOACK;
+    const name = std.mem.span(@as([*:0]const u8, @ptrCast(name_ptr)));
+    for (cfg.entries) |e| {
+        if (std.ascii.eqlIgnoreCase(name, e.host)) {
+            _ = f.SSL_set_SSL_CTX(ssl, e.ctx);
+            return SSL_TLSEXT_ERR_OK;
+        }
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
 
 // Pick "h2" from the client's ALPN offer if present; otherwise decline (the
 // handshake then proceeds with no ALPN and saltare serves HTTP/1.1). Only
@@ -239,7 +273,7 @@ const SSL_OP_ENABLE_KTLS: c_long = 0x00000008;
 const SSL_OP_ENABLE_KTLS_TX_ZEROCOPY_SENDFILE: c_long = 0x00000010;
 const SSL_CTRL_OPTIONS: c_int = 32;
 
-pub fn newContext(
+fn buildContext(
     cert_file: [*c]const u8,
     key_file: [*c]const u8,
     session_cache_size: u32,
@@ -340,6 +374,132 @@ pub fn newContext(
     }
 
     return ctx;
+}
+
+pub fn newContext(
+    cert_file: [*c]const u8,
+    key_file: [*c]const u8,
+    session_cache_size: u32,
+    ca_file: [*c]const u8,
+    verify_client: bool,
+    enable_ktls: bool,
+    enable_http2: bool,
+    ciphers: [*c]const u8,
+    min_version: [*c]const u8,
+    cert_reqs: c_int,
+    key_password: [*c]const u8,
+) InitError!*Ctx {
+    return buildContext(
+        cert_file,
+        key_file,
+        session_cache_size,
+        ca_file,
+        verify_client,
+        enable_ktls,
+        enable_http2,
+        ciphers,
+        min_version,
+        cert_reqs,
+        key_password,
+    );
+}
+
+fn dupeZ(alloc: std.mem.Allocator, bytes: []const u8) ![:0]u8 {
+    const buf = try alloc.allocSentinel(u8, bytes.len, 0);
+    @memcpy(buf[0..bytes.len], bytes);
+    return buf;
+}
+
+/// v1.15: default certificate plus per-host SNI certificates.
+/// `sni_csv` is `host|cert|key;host|cert|key` (paths must not contain `|`
+/// or `;`). The default context and every SNI context share ciphers,
+/// protocol version, mTLS and ALPN policy. The SNI config is intentionally
+/// process-lifetime: contexts live until the server exits.
+pub fn newContextSni(
+    cert_file: [*c]const u8,
+    key_file: [*c]const u8,
+    session_cache_size: u32,
+    ca_file: [*c]const u8,
+    verify_client: bool,
+    enable_ktls: bool,
+    enable_http2: bool,
+    ciphers: [*c]const u8,
+    min_version: [*c]const u8,
+    cert_reqs: c_int,
+    key_password: [*c]const u8,
+    sni_csv: [*c]const u8,
+) InitError!*Ctx {
+    const default_ctx = try buildContext(
+        cert_file,
+        key_file,
+        session_cache_size,
+        ca_file,
+        verify_client,
+        enable_ktls,
+        enable_http2,
+        ciphers,
+        min_version,
+        cert_reqs,
+        key_password,
+    );
+    if (sni_csv == null) return default_ctx;
+    const csv = std.mem.span(sni_csv);
+    if (csv.len == 0) return default_ctx;
+    const f = funcs orelse return default_ctx;
+
+    const alloc = std.heap.c_allocator;
+    var entries: std.ArrayList(SniEntry) = .empty;
+    var it = std.mem.splitScalar(u8, csv, ';');
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        var parts = std.mem.splitScalar(u8, entry, '|');
+        const host = parts.next() orelse continue;
+        const cert = parts.next() orelse continue;
+        const key = parts.next() orelse continue;
+        if (parts.next() != null) continue;
+        if (host.len == 0 or cert.len == 0 or key.len == 0) continue;
+
+        const cert_z = dupeZ(alloc, cert) catch continue;
+        defer alloc.free(cert_z);
+        const key_z = dupeZ(alloc, key) catch continue;
+        defer alloc.free(key_z);
+        const ctx = buildContext(
+            cert_z.ptr,
+            key_z.ptr,
+            session_cache_size,
+            ca_file,
+            verify_client,
+            enable_ktls,
+            enable_http2,
+            ciphers,
+            min_version,
+            cert_reqs,
+            key_password,
+        ) catch continue;
+        entries.append(alloc, .{ .host = host, .ctx = ctx }) catch {
+            freeContext(ctx);
+            continue;
+        };
+    }
+    if (entries.items.len == 0) {
+        entries.deinit(alloc);
+        return default_ctx;
+    }
+    const owned = entries.toOwnedSlice(alloc) catch return default_ctx;
+    const cfg = alloc.create(SniConfig) catch return default_ctx;
+    cfg.* = .{ .entries = owned };
+    _ = f.SSL_CTX_callback_ctrl(
+        default_ctx,
+        SSL_CTRL_SET_TLSEXT_SERVERNAME_CB,
+        @ptrCast(&sniSelect),
+    );
+    _ = f.SSL_CTX_ctrl(
+        default_ctx,
+        SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG,
+        0,
+        @ptrCast(cfg),
+    );
+    return default_ctx;
 }
 
 pub fn freeContext(ctx: *Ctx) void {

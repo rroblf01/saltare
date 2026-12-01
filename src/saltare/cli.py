@@ -375,6 +375,13 @@ def main(argv: list[str] | None = None) -> None:
         help="password for an encrypted TLS private key (prefer the env var)",
     )
     parser.add_argument(
+        "--ssl-sni-cert",
+        action="append",
+        default=None,
+        metavar="HOST,CERT,KEY",
+        help="extra certificate selected by SNI (repeatable)",
+    )
+    parser.add_argument(
         "--no-inactivity-timeouts",
         action="store_true",
         help="restore v1.13 total-duration body/write timeouts instead of re-arming on activity",
@@ -748,6 +755,15 @@ def main(argv: list[str] | None = None) -> None:
         sys.path.insert(0, _dir)
 
     app = _load_app(args.app, factory=args.factory)
+
+    _sni_certs: list[tuple[str, str, str]] = []
+    for _entry in args.ssl_sni_cert or []:
+        _parts = _entry.split(",", 2)
+        if len(_parts) != 3 or not all(_parts):
+            parser.error(
+                f"--ssl-sni-cert expects HOST,CERT,KEY (got {_entry!r})"
+            )
+        _sni_certs.append((_parts[0], _parts[1], _parts[2]))
     run(
         app,
         host=args.host,
@@ -840,4 +856,5 @@ def main(argv: list[str] | None = None) -> None:
         ssl_keyfile_password=args.ssl_keyfile_password or os.environ.get("SALTARE_SSL_KEY_PASSWORD"),
         inactivity_timeouts=not args.no_inactivity_timeouts,
         h2_prior_knowledge=args.h2_prior_knowledge,
+        ssl_sni_certs=_sni_certs or None,
     )

@@ -7,7 +7,7 @@ default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
 Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 547 passed, 2 skipped.
+on Zig 0.17.1: 549 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
@@ -126,6 +126,20 @@ on Zig 0.17.1: 547 passed, 2 skipped.
   inherited fd with `workers=1`. `pip install saltare[gunicorn]` pulls the
   optional dependency.
 
+- **HTTP/2 stream multiplexing.** Each connection now keeps a map of live
+  streams (dispatch handle + response transcoder + flow-control window), so
+  concurrent HEADERS/DATA on one connection are dispatched independently and
+  their HEADERS/DATA frames are interleaved on the shared write buffer.
+  Previously the second HEADERS overwrote the first handle/transcoder and one
+  response was lost. Per-stream `WINDOW_UPDATE` resumes only the blocked
+  stream; `RST_STREAM` aborts only that stream.
+
+- **SNI / multiple certificates.** `--ssl-sni-cert HOST,CERT,KEY` (repeatable;
+  `ssl_sni_certs=[...]` on the Python API) installs a servername callback that
+  swaps `SSL_CTX` per hostname while the default certificate serves unknown
+  names. Ciphers, TLS version, mTLS and ALPN policy are copied to every SNI
+  context.
+
 - **Free-threaded wheels.** `cp315t` joins the cibuildwheel build list and
   the Linux / macOS / arm64 test matrices, so free-threaded CPython gets a
   real wheel instead of falling back to the sdist.
@@ -141,15 +155,9 @@ on Zig 0.17.1: 547 passed, 2 skipped.
 
 ### Not built — and why
 
-- **HTTP/2 stream multiplexing.** h2c upgrade and prior-knowledge both work,
-  but dispatch is still one stream at a time per connection. Concurrent
-  streams need per-stream Python state and a response scheduler; that is a
-  dedicated milestone, not a patch inside this release. (Multiplexing is
-  already ahead of uvicorn, which has no HTTP/2 transport.)
-- **SNI / multi-certificate and hot TLS reload.** Cipher lists, protocol
-  version, client-cert requirements and encrypted-key passwords are wired;
-  serving several certificates by `server_name` needs an SNI callback plus a
-  context swap, and is deferred.
+- **Hot TLS certificate reload.** SNI/multi-cert is implemented, but
+  reloading a changed certificate without restarting still needs a safe
+  context swap on SIGHUP; the current context is built once at startup.
 - **Zero-downtime reload.** `--reload` still SIGTERMs and respawns the dev
   child (brief gap). A new-generation worker with `SO_REUSEPORT` and a drain
   of the old one is a separate change.
@@ -168,9 +176,6 @@ on Zig 0.17.1: 547 passed, 2 skipped.
   16 KiB pool still get `431`, which matches uvicorn's default `h11`
   `max_incomplete_event_size`; the reported failure was body-related and is
   covered by the changes above.
-- **Free-threaded 3.15 (`cp315t`) wheels.** Not requested and not part of the
-  existing support matrix; the PEP 684 state model would need a separate
-  review before shipping that tag.
 
 
 ## 1.13.0

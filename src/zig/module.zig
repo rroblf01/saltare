@@ -234,10 +234,11 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     var inactivity_timeouts_flag: c_int = 1;
     var h2_prior_knowledge_flag: c_int = 0;
     var inherited_fd: c_int = -1;
+    var sni_z: [*c]const u8 = null;
 
     if (py.PyArg_ParseTuple(
         args,
-        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizziziii",
+        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizziziiiz",
         &app,
         &host_z,
         &port,
@@ -304,6 +305,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         &inactivity_timeouts_flag,
         &h2_prior_knowledge_flag,
         &inherited_fd,
+        &sni_z,
     ) == 0) {
         return null;
     }
@@ -426,7 +428,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     // serve() time with a clear Python exception, not at first connection.
     var tls_ctx: ?*tls.Ctx = null;
     if (both_set) {
-        tls_ctx = tls.newContext(ssl_cert_z, ssl_key_z, tls_session_cache, ssl_ca_z, ssl_verify_client_flag != 0, ktls_flag != 0, http2_flag != 0, ssl_ciphers_z, ssl_min_version_z, ssl_cert_reqs, ssl_key_password_z) catch |err| {
+        tls_ctx = tls.newContextSni(ssl_cert_z, ssl_key_z, tls_session_cache, ssl_ca_z, ssl_verify_client_flag != 0, ktls_flag != 0, http2_flag != 0, ssl_ciphers_z, ssl_min_version_z, ssl_cert_reqs, ssl_key_password_z, sni_z) catch |err| {
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrintSentinel(
                 &msg_buf,
