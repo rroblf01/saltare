@@ -200,3 +200,49 @@ def test_h2_two_streams_multiplexed() -> None:
 
     assert statuses == {1: 200, 3: 200}
     assert bodies == {1: b"2", 3: b"2"}
+
+
+def test_h2_two_streams_with_request_bodies() -> None:
+    """Per-stream DATA routing: bodies on concurrent streams stay separate."""
+    h2_conn_mod = pytest.importorskip("h2.connection")
+    import h2.config
+    import h2.events
+
+    port = _free_port()
+    _serve(port, _upload_app, h2_prior_knowledge=True)
+
+    conn = h2_conn_mod.H2Connection(
+        config=h2.config.H2Configuration(client_side=True)
+    )
+    conn.initiate_connection()
+    conn.send_headers(1, [
+        (":method", "POST"), (":authority", "localhost"),
+        (":scheme", "http"), (":path", "/a"), ("content-length", "5"),
+    ])
+    conn.send_headers(3, [
+        (":method", "POST"), (":authority", "localhost"),
+        (":scheme", "http"), (":path", "/b"), ("content-length", "7"),
+    ])
+    conn.send_data(1, b"aaaaa", end_stream=True)
+    conn.send_data(3, b"bbbbbbb", end_stream=True)
+
+    bodies: dict[int, bytes] = {}
+    ended: set[int] = set()
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(conn.data_to_send())
+        deadline = time.monotonic() + 5.0
+        while len(ended) < 2 and time.monotonic() < deadline:
+            data = sock.recv(65535)
+            if not data:
+                break
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.DataReceived):
+                    bodies[ev.stream_id] = bodies.get(ev.stream_id, b"") + ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id
+                    )
+                elif isinstance(ev, h2.events.StreamEnded):
+                    ended.add(ev.stream_id)
+            sock.sendall(conn.data_to_send())
+
+    assert bodies == {1: b"5", 3: b"7"}
