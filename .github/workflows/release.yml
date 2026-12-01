@@ -49,6 +49,8 @@ jobs:
     # internal jobs all have to pass. `needs: build-and-test` below is
     # what makes publish wait for all of them.
     uses: ./.github/workflows/build-and-test.yml
+    with:
+      macos: true
 
   # PyPI publish. Gated on tag pushes AND on the whole build-and-test
   # matrix passing — including test_macos, which runs inside the called

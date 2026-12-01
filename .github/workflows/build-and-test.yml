@@ -12,6 +12,13 @@ name: Build & release wheels
 
 on:
   workflow_call:
+    inputs:
+      # macOS arm64 hosted runners are capacity-constrained and can sit in
+      # the "not acquired" queue until GitHub cancels the job. Push CI runs
+      # Linux only so it stays green; release tags keep the macOS gate on.
+      macos:
+        type: boolean
+        default: true
 
 env:
   ZIG_VERSION: "0.17.1"
@@ -29,6 +36,9 @@ jobs:
   # 12 build jobs + the sdist peak safely under it.
   build_wheels:
     name: wheels ${{ matrix.libc }} ${{ matrix.arch }} s${{ matrix.shard }}
+    # Matrix jobs cannot be removed conditionally, so skip the macOS rows
+    # when the caller opted out. Linux tests still run.
+    if: ${{ inputs.macos || !startsWith(matrix.os, 'macos') }}
     runs-on: ${{ matrix.os }}
     env:
       # Every directory the build reads or writes is declared here, once,
@@ -356,6 +366,7 @@ jobs:
   # test certs (it supports -addext), so no PATH surgery needed there.
   test_macos:
     name: test macos arm64 cp${{ matrix.py_short }}
+    if: ${{ inputs.macos }}
     needs: build_wheels
     runs-on: macos-15
     strategy:
