@@ -1,0 +1,148 @@
+"""Operational changes in v1.14: inactivity timeouts + h2 prior knowledge."""
+
+from __future__ import annotations
+
+import platform as _platform
+import socket
+import threading
+import time
+
+import pytest
+
+_TIMING_FACTOR: float = 4.0 if _platform.machine() in {"aarch64", "arm64"} else 2.0
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _serve(port: int, app, **kwargs) -> None:
+    from saltare import run
+
+    threading.Thread(
+        target=run,
+        args=(app,),
+        kwargs={"host": "127.0.0.1", "port": port, **kwargs},
+        daemon=True,
+    ).start()
+    deadline = time.monotonic() + 2.0 * _TIMING_FACTOR
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except (ConnectionRefusedError, socket.timeout):
+            time.sleep(0.05)
+    pytest.fail("server never became ready")
+
+
+async def _lifespan(receive, send) -> None:
+    while True:
+        msg = await receive()
+        if msg["type"] == "lifespan.startup":
+            await send({"type": "lifespan.startup.complete"})
+        elif msg["type"] == "lifespan.shutdown":
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+
+async def _upload_app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await _lifespan(receive, send)
+        return
+    total = 0
+    while True:
+        msg = await receive()
+        total += len(msg.get("body", b""))
+        if not msg.get("more_body", False):
+            break
+    body = str(total).encode()
+    await send({"type": "http.response.start", "status": 200,
+                "headers": [(b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _scope_app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await _lifespan(receive, send)
+        return
+    await receive()
+    body = scope["http_version"].encode()
+    await send({"type": "http.response.start", "status": 200,
+                "headers": [(b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+
+def test_slow_but_progressing_upload_survives_body_timeout() -> None:
+    """body_timeout is now an inactivity timer, not a total deadline."""
+    port = _free_port()
+    _serve(port, _upload_app, body_timeout=2)
+
+    payload = b"x" * 512
+    with socket.create_connection(("127.0.0.1", port), timeout=10.0) as sock:
+        sock.sendall(
+            b"POST /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            b"Content-Length: " + str(len(payload) * 6).encode() + b"\r\n\r\n"
+        )
+        # 6 chunks x 0.5 s = 3 s total, past the 2 s body_timeout, but no
+        # single gap is anywhere near it.
+        for _ in range(6):
+            sock.sendall(payload)
+            time.sleep(0.5)
+        sock.settimeout(5.0)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    assert b"HTTP/1.1 200 OK" in data
+    assert str(len(payload) * 6).encode() in data.split(b"\r\n\r\n", 1)[1]
+
+
+def test_h2_prior_knowledge() -> None:
+    h2_conn_mod = pytest.importorskip("h2.connection")
+    import h2.config
+    import h2.events
+
+    port = _free_port()
+    _serve(port, _scope_app, h2_prior_knowledge=True)
+
+    conn = h2_conn_mod.H2Connection(
+        config=h2.config.H2Configuration(client_side=True)
+    )
+    conn.initiate_connection()
+    conn.send_headers(1, [
+        (":method", "GET"),
+        (":authority", "localhost"),
+        (":scheme", "http"),
+        (":path", "/"),
+    ], end_stream=True)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(conn.data_to_send())
+        status: int | None = None
+        body = b""
+        ended = False
+        deadline = time.monotonic() + 5.0
+        while not ended and time.monotonic() < deadline:
+            data = sock.recv(65535)
+            if not data:
+                break
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    for k, v in ev.headers:
+                        if k == b":status" or k == ":status":
+                            status = int(v)
+                elif isinstance(ev, h2.events.DataReceived):
+                    body += ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id
+                    )
+                elif isinstance(ev, h2.events.StreamEnded):
+                    ended = True
+            sock.sendall(conn.data_to_send())
+
+    assert status == 200
+    assert body == b"2"

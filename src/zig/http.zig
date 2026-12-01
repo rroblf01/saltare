@@ -162,13 +162,11 @@ fn connectionTokenPresent(value: []const u8, needle: []const u8) bool {
     return false;
 }
 
-// 32 covers virtually every real-world request (typical browsers send
-// 12–18 headers; even a heavily-cookied / JWT-laden API request rarely
-// exceeds 24). Lowered from 64 in v1.1 — saves ~1 KiB per active pool
-// buffer because the parsed-headers array lives inside the buffer
-// struct (see `pool.zig`). Requests with more than this many headers
-// still get a clean 431 via the parser's "too many headers" path.
-pub const max_headers = 32;
+// 64 covers proxy-heavy API requests (X-Forwarded-*, tracing, auth,
+// cookies, CDN headers) without the 431 cliff the old 32-field limit
+// produced. The parsed array lives inside the pool buffer; 64 × 8 B is
+// +256 B on an *active* buffer, released with it on keep-alive idle.
+pub const max_headers = 64;
 
 /// Percent-decode `src` into `dst`. Returns the number of decoded bytes
 /// written. `dst` must be at least `src.len` bytes long (decoded length is

@@ -6,8 +6,8 @@
 default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
-unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 528 passed, 2 skipped.
+Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
+on Zig 0.17.1: 540 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
@@ -74,7 +74,67 @@ on Zig 0.17.1: 528 passed, 2 skipped.
   also moves `pydantic-core` to 2.50.5, the first release with cp315 wheels,
   so `uv sync` no longer needs a Rust toolchain on 3.15.
 
+- **uvicorn/daphne launcher parity.** `--factory`, `--app-dir`, `--env-file`,
+  `--root-path`, `--log-level`, `--forwarded-allow-ips` and `--ws-max-size`
+  are wired through the CLI and `saltare.run()`. `scope["root_path"]` is no
+  longer hardcoded to `""`, and `scope["client"]` now carries the real TCP
+  peer even when `proxy_headers` is off.
+
+- **Trusted-proxy allowlist.** `proxy_headers=True` no longer trusts every
+  client's `X-Forwarded-For`: the TCP peer must match `forwarded_allow_ips`
+  (loopback by default, exact IPs / CIDR / `*`). The Zig rate limiter applies
+  the same check, so a spoofed header cannot dodge a per-IP bucket.
+
+- **ASGI extensions and `Date`.** `scope["extensions"]` advertises
+  `http.response.trailers`, `http.response.pathsend` and
+  `http.response.early_hint`; `http.response.pathsend` reuses the zero-copy
+  sendfile path, `http.response.early_hint` emits `103`, and every Python
+  response now has an RFC 7231 `Date` header (formatted once per wall-clock
+  second).
+
+- **Configurable message caps.** `ws_max_size` replaces the fixed 1 MiB
+  WebSocket fragment/outgoing cap with uvicorn's 16 MiB default (0 keeps the
+  default), and `http.max_headers` is raised from 32 to 64 so proxy-heavy
+  requests are not rejected with 431.
+
+- **Inactivity timeouts.** `body_timeout` / `write_timeout` are re-armed on
+  every successful read/write instead of being a total deadline, so a slow
+  but progressing large upload is not killed at 30 s. `--no-inactivity-timeouts`
+  restores the v1.13 semantics.
+
+- **Worker lifecycle.** `--max-requests N` recycles a worker after N
+  requests (gunicorn's `max-requests`), `--respawn-workers` replaces the v1.0
+  "one worker dies, the pod dies" policy with a respawn, and `--sd-notify`
+  sends systemd `READY=1` / `STOPPING=1`.
+
+- **TLS knobs.** `--ssl-ciphers`, `--ssl-min-version` (`tls1.2` / `tls1.3`),
+  `--ssl-cert-reqs` (none / optional / required) and
+  `--ssl-keyfile-password` (or `SALTARE_SSL_KEY_PASSWORD`) are passed to the
+  lazily-loaded OpenSSL context.
+
+- **HTTP/2 prior knowledge.** `--h2-prior-knowledge` accepts the cleartext
+  connection preface without requiring the h2c `Upgrade` dance.
+
 ### Not built — and why
+
+- **HTTP/2 stream multiplexing.** h2c upgrade and prior-knowledge both work,
+  but dispatch is still one stream at a time per connection. Concurrent
+  streams need per-stream Python state and a response scheduler; that is a
+  dedicated milestone, not a patch inside this release. (Multiplexing is
+  already ahead of uvicorn, which has no HTTP/2 transport.)
+- **SNI / multi-certificate and hot TLS reload.** Cipher lists, protocol
+  version, client-cert requirements and encrypted-key passwords are wired;
+  serving several certificates by `server_name` needs an SNI callback plus a
+  context swap, and is deferred.
+- **Zero-downtime reload / inotify.** `--reload` remains the poll-and-respawn
+  supervisor. An inotify watcher and a new-generation worker with
+  `SO_REUSEPORT` would remove the dev-only restart gap; both are larger than
+  the rest of this compatibility batch.
+- **Gunicorn worker class.** Saltare's own pre-fork supervisor covers the
+  `--workers`/`--max-requests` cases; a `gunicorn.workers` adapter would need
+  to inherit gunicorn's listening fd through the C ABI.
+- **Free-threaded `cp315t` wheels.** Building them without a benchmark run
+  would ship an unvalidated ABI; deferred until the RSS/rps numbers exist.
 
 - **A bigger read buffer instead of streaming.** Raising the pool to 2 MiB
   would make one upload cost 2 MiB of resident memory per active connection

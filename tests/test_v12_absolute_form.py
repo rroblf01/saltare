@@ -240,15 +240,15 @@ def _raw_with_headers(port: int, n_x_fields: int) -> int:
 
 
 def test_header_count_at_the_limit_is_served() -> None:
-    """30 X- fields + Host + Connection = 32 total, exactly
-    `max_headers=32`. Must be served — an off-by-one here would reject
+    """62 X- fields + Host + Connection = 64 total, exactly
+    `max_headers=64`. Must be served — an off-by-one here would reject
     legitimate traffic."""
     port = _serve()
-    assert _raw_with_headers(port, 30) == 200
+    assert _raw_with_headers(port, 62) == 200
 
 
 def test_header_count_over_the_limit_is_431() -> None:
-    """31 X- fields + Host + Connection overflows `max_headers=32`.
+    """63 X- fields + Host + Connection overflows `max_headers=64`.
 
     This used to answer 400, which is the wrong code: a field-count
     overflow is the same condition as the byte ceiling, and RFC 6585 §5
@@ -256,7 +256,7 @@ def test_header_count_over_the_limit_is_431() -> None:
     returned 400.
     """
     port = _serve()
-    assert _raw_with_headers(port, 31) == 431
+    assert _raw_with_headers(port, 63) == 431
 
 
 def test_oversized_header_returns_431_not_a_reset() -> None:

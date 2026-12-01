@@ -157,7 +157,7 @@ Local time. Drops the v0.15 JSON shape — easier to grep / awk. The format is p
 
 ## Status
 
-> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 528 tests pass.**
+> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 540 tests pass.**
 
 > Earlier release history is in [CHANGELOG.md](CHANGELOG.md), which records each
 > version's decisions — including what was deliberately *not* built and the
@@ -980,21 +980,30 @@ Network
   --host HOST                   bind address (default 127.0.0.1; use :: or [::1] for v6)
   --port PORT                   bind port (default 8000)
   --uds PATH                    bind a Unix domain socket instead
+  --root-path PATH              ASGI root_path for a reverse-proxy mount prefix
   --listen-backlog N            listen(2) backlog (default 256)
   --workers N                   number of pre-fork workers (0 = auto-cpu-count, capped at 4)
+  --max-requests N              recycle each worker after N requests (0 = never)
+  --respawn-workers             respawn a crashed worker instead of killing the cluster
+  --sd-notify                   send READY=1/STOPPING=1 to systemd
 
 TLS (lazy-loaded — system libssl needed only when these are passed)
   --ssl-certfile PATH           TLS certificate (PEM)
   --ssl-keyfile PATH            TLS private key (PEM)
   --ssl-ca-file PATH            CA bundle for client cert verification (mTLS)
   --ssl-verify-client           require + verify client cert (mTLS)
+  --ssl-cert-reqs N             0=none, 1=optional, 2=required client cert
+  --ssl-ciphers LIST            OpenSSL cipher list
+  --ssl-min-version VERSION     tls1.2 (default) or tls1.3
+  --ssl-keyfile-password PASS   password for an encrypted key (prefer SALTARE_SSL_KEY_PASSWORD)
   --tls-session-cache-size N    OpenSSL session cache size (0 = disabled)
 
 Timeouts (seconds)
   --header-timeout SECS         accept → headers parsed (default 5)
   --keep-alive-timeout SECS     idle keepalive (default 5)
-  --body-timeout SECS           headers → body fully received (default 30)
-  --write-timeout SECS          maximum time in writing state (default 30)
+  --body-timeout SECS           headers → body (inactivity, default 30)
+  --write-timeout SECS          maximum time in writing state (inactivity, default 30)
+  --no-inactivity-timeouts      restore total-duration body/write deadlines
   --shutdown-timeout SECS       graceful drain ceiling on SIGTERM (default 30)
   --drain-wait-seconds SECS    wait for in-flight requests during drain (default 5)
   --ws-keepalive-timeout SECS   WebSocket ping interval (default 20)
@@ -1014,7 +1023,9 @@ TCP tuning
 Resource caps
   --max-concurrent-connections N    accepted sockets held open (default 1024)
   --max-keepalive-requests N        requests per connection before close (default 1000)
-  --max-request-body BYTES          oversize body → 413 (default 1 MiB)
+  --max-request-body BYTES          oversize body → 413 (default 0 = unlimited)
+  --ws-max-size BYTES               max WebSocket message (default 16 MiB)
+  --max-requests N                  recycle each worker after N requests (0 = never)
   --http-pool-max N                 pooled HTTP state objects per worker (0 = no pool, default 128)
   --max-connections-per-ip N        per-IP open connection cap (0 = disabled)
   --max-connection-lifetime SECS    wall-clock connection age cap (0 = disabled)
@@ -1033,6 +1044,7 @@ Request / response shaping
   --access-log                      one JSON line per request to stderr
   --access-log-path FILE            route the JSON log to a file instead
   --proxy-headers                   parse X-Forwarded-* / X-Real-IP into scope + rate-limit
+  --forwarded-allow-ips LIST        peers trusted for X-Forwarded-* (default loopback; '*' all)
   --proxy-protocol                  HAProxy PROXY-protocol v1 + v2 at every accept
   --request-id-header NAME          auto-generate request ID + scope key + response header
   --server-timing                   emit `Server-Timing: total;dur=<ms>` per response
@@ -1049,6 +1061,10 @@ Operational
 
 Development (v1.4)
   --reload                          autoreload: poll watch dirs + SIGTERM/respawn on change
+  --factory                         call the app target and serve its return value
+  --app-dir DIR                     add DIR to sys.path before importing (repeatable)
+  --env-file FILE                   load KEY=VALUE pairs before importing the app
+  --log-level LEVEL                 root Python logging level (trace/debug/info/warning/error/critical)
   --reload-dir DIR                  watch directory (repeatable; default: cwd)
   --reload-include GLOB             fnmatch glob to include (repeatable; default: '*.py')
   --reload-exclude GLOB             fnmatch glob to exclude (repeatable)
@@ -1063,6 +1079,7 @@ Operational depth (v1.5)
 
 HTTP/2 (v1.9)
   --http2                           enable ALPN h2 on TLS handshakes (HTTP/2 dispatch via existing ASGI path)
+  --h2-prior-knowledge              accept a cleartext HTTP/2 preface without the h2c upgrade
 
 Compression (v1.4; lazy dlopen — libs only loaded when flags are on)
   --response-gzip                   negotiate Accept-Encoding: gzip (single-shot + streaming)
@@ -1084,6 +1101,35 @@ Observability extras (v1.4)
 ```
 
 Same flags are available on the `saltare.run()` Python API — the kwarg names match the CLI flags with hyphens replaced by underscores.
+
+### uvicorn / daphne compatibility (v1.14)
+
+Saltare is intentionally close to uvicorn's launcher surface, so migration is mostly a rename:
+
+| uvicorn / daphne | saltare |
+| --- | --- |
+| `uvicorn main:app` | `saltare main:app` |
+| `--factory` | `--factory` |
+| `--app-dir DIR` | `--app-dir DIR` (repeatable) |
+| `--env-file FILE` | `--env-file FILE` |
+| `--root-path /api` | `--root-path /api` |
+| `--proxy-headers` | `--proxy-headers` |
+| `--forwarded-allow-ips` | `--forwarded-allow-ips` |
+| `--ws-max-size` | `--ws-max-size` (default 16 MiB) |
+| `--limit-concurrency` | `--max-concurrent-connections` (TCP-level) |
+| `--timeout-graceful-shutdown` | `--shutdown-timeout` |
+| `--log-level` | `--log-level` |
+| `daphne -b -p` | `saltare --host --port` |
+| `daphne -u PATH` | `saltare --uds PATH` |
+
+ASGI scope parity added in v1.14:
+
+- `scope["root_path"]` is configurable instead of hardcoded `""`.
+- `scope["client"]` is the real TCP peer (IP + port) even when `proxy_headers` is off; `X-Forwarded-*` is only honoured when the peer matches `--forwarded-allow-ips` (loopback by default, CIDR supported, `*` trusts everyone).
+- `scope["extensions"]` advertises `http.response.trailers`, `http.response.pathsend` and `http.response.early_hint`.
+- `http.response.pathsend` is accepted as the standard spelling of `saltare.sendfile`.
+- `http.response.early_hint` emits a `103 Early Hints` before the final head.
+- Every Python-emitted response carries an RFC 7231 `Date` header (cached per second).
 
 ## Production deployment
 

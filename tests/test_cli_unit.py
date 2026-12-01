@@ -307,6 +307,34 @@ class TestLoadApp:
         with pytest.raises(SystemExit, match="expected 'module:attribute'"):
             CLI._load_app("module:")
 
+    def test_factory_calls_the_attribute(self, tmp_path, monkeypatch):
+        mod = tmp_path / "saltare_factory_mod.py"
+        mod.write_text("def make():\n    return {'made': True}\n")
+        monkeypatch.syspath_prepend(str(tmp_path))
+        assert CLI._load_app("saltare_factory_mod:make", factory=True) == {"made": True}
+
+    def test_factory_requires_callable(self):
+        assert CLI._load_app("os:sep", factory=False) == os.sep
+        with pytest.raises(SystemExit, match="not callable"):
+            CLI._load_app("os:sep", factory=True)
+
+
+class TestEnvFile:
+    def test_load_env_file_does_not_override(self, tmp_path, monkeypatch):
+        env = tmp_path / ".env"
+        env.write_text("# comment\nexport FOO=from_file\nBAR='quoted value'\n")
+        monkeypatch.setenv("FOO", "from_env")
+        monkeypatch.delenv("BAR", raising=False)
+        CLI._load_env_file(str(env))
+        assert os.environ["FOO"] == "from_env"
+        assert os.environ["BAR"] == "quoted value"
+
+    def test_malformed_line_is_fatal(self, tmp_path):
+        env = tmp_path / ".env"
+        env.write_text("NO_EQUALS\n")
+        with pytest.raises(SystemExit, match="invalid line"):
+            CLI._load_env_file(str(env))
+
 
 # ===================================================================
 # _RUNTIME_CONFIG_KEYS
