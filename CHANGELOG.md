@@ -165,7 +165,11 @@ on Zig 0.17.1: 554 passed, 2 skipped.
 
 - **Free-threaded wheels.** `cp315t` joins the cibuildwheel build list and
   the Linux / macOS / arm64 test matrices, so free-threaded CPython gets a
-  real wheel instead of falling back to the sdist.
+  real wheel instead of falling back to the sdist. The extension declares
+  `Py_MOD_GIL_NOT_USED`; `src/zig/c/py.c` neutralises Python 3.15t's
+  `_Py_ALIGNED_DEF(4, uintptr_t)` (which `zig translate-c` rejects) and
+  `module.zig` sets the static-module flag that the free-threaded
+  `PyModuleDef_Init` requires.
 
 - **Daphne in the benchmark harness.** `benchmarks.run_daphne` plus
   `--include-daphne` (and the Docker bench stage installs daphne) puts the

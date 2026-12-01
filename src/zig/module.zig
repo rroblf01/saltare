@@ -1026,11 +1026,14 @@ var methods = [_]py.PyMethodDef{
 
 var module_def: py.PyModuleDef = std.mem.zeroes(py.PyModuleDef);
 
-// Multi-phase init slot ids (CPython moduleobject.h). Defined manually
-// because Zig's `@cImport` doesn't surface the `#define`s as decls.
-const Py_mod_exec: c_int = 2; // PEP 489, all supported versions
-const Py_mod_multiple_interpreters: c_int = 3; // PEP 489/684, CPython 3.12+
-const Py_mod_gil: c_int = 4; // PEP 703, CPython 3.13+
+// Multi-phase init slot ids (CPython moduleobject.h). Use the translate-c
+// constants rather than hardcoded numbers: Python 3.15 renumbers every slot
+// behind `_Py_SLOT_COMPAT_VALUE` (Py_mod_exec becomes 85 instead of 2), and
+// the free-threaded interpreter rejects the old ids with "invalid
+// PyModuleDef, extension possibly compiled for non-free-threaded Python".
+const Py_mod_exec: c_int = py.Py_mod_exec;
+const Py_mod_multiple_interpreters: c_int = py.Py_mod_multiple_interpreters;
+const Py_mod_gil: c_int = py.Py_mod_gil;
 
 // v1.11 PEP 684: the module's execution slot. Runs once per module load
 // (per interpreter). Single-interpreter behaviour is unchanged.
@@ -1048,6 +1051,18 @@ export fn PyInit__core() ?*py.PyObject {
     // Cap glibc malloc arenas as early as possible so the Python heap
     // stays in one arena from here on. Skips on non-glibc targets.
     capMallocArenas();
+
+    // CPython 3.15 free-threaded checks the static-initializer bits in
+    // `ob_flags` before accepting a multi-phase PyModuleDef (see
+    // PyModuleDef_Init): `_Py_STATICALLY_ALLOCATED_FLAG (1<<2)` plus
+    // `_Py_LEGACY_ABI_CHECK_FLAG (1<<1)`. `std.mem.zeroes` leaves them at
+    // zero, which the free-threaded build reports as "invalid PyModuleDef,
+    // extension possibly compiled for non-free-threaded Python".
+    if (comptime @hasDecl(py, "Py_GIL_DISABLED")) {
+        if (comptime py.Py_GIL_DISABLED != 0) {
+            module_def.m_base.ob_base.ob_flags = 1 << 2;
+        }
+    }
 
     module_slots[0] = .{ .slot = Py_mod_exec, .value = @ptrCast(@constCast(&coreModExec)) };
     var n: usize = 1;
@@ -1078,8 +1093,11 @@ export fn PyInit__core() ?*py.PyObject {
         n += 1;
     }
     if (comptime py.PY_VERSION_HEX >= 0x030D0000) {
-        // Py_MOD_GIL_USED == (void *)0 — saltare drives Python under the GIL.
-        module_slots[n] = .{ .slot = Py_mod_gil, .value = null };
+        // Py_MOD_GIL_NOT_USED == (void *)1. The extension is driven from a
+        // single event-loop thread and its process-wide state is atomics or
+        // set-once config, so free-threaded CPython can keep the GIL off.
+        // On GIL builds the value is ignored.
+        module_slots[n] = .{ .slot = Py_mod_gil, .value = @ptrFromInt(1) };
         n += 1;
     }
     module_slots[n] = .{ .slot = 0, .value = null };
