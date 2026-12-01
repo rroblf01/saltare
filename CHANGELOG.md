@@ -1,5 +1,97 @@
 # Changelog
 
+## 1.14.0
+
+**Theme: uploads larger than the read buffer actually stream — and there is no
+default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
+upload hung until the client timed out on a default server. Both are fixed,
+chunked bodies get the same treatment, and `max_request_body` now defaults to
+unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
+on Zig 0.17.1: 528 passed, 2 skipped.
+
+- **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
+  overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
+  and anything above it (20 KB, 64 KB, 1 MB, 2 MB) got no response at all.
+  The threshold is `pool.LARGE_DATA_SIZE`, i.e. the point where the request
+  stops being fully buffered and starts streaming. The reported 2 MB file
+  upload was the same bug, not an unrelated size limit.
+
+- **Root cause 1 — the streaming deadlock.** `dispatchStreaming()` sets
+  `conn.body_streaming = true`, but `dispatchWithBody()` leaves the connection
+  in `.writing`. `handleConnEvent()` routed *every* readable event in
+  `.writing` to `doWrite()`, so `doReadHttp()` → `streamReceiveMore()` was
+  never called again and the rest of the body stayed in the socket forever.
+  `.writing` now sends readable events to `doRead()` while `body_streaming` is
+  set; writable events still go to `doWrite()`.
+
+- **Root cause 2 — the duplicated request head.** With the routing fixed, the
+  initial streaming chunk had already been copied into Python, but
+  `read_total` still pointed past the header block. The first
+  `streamReceiveMore()` would have re-pushed `data[0..read_total]` — headers
+  included — as body bytes, over-counting the body and leaving real bytes
+  unread. `dispatchStreaming()` now resets `read_total` after handing the
+  initial slice to `httpDispatchStart()` (which copies it into a `PyBytes`);
+  `dispatchWithBody()` takes explicit body bounds so both streaming paths are
+  unambiguous.
+
+- **Chunked bodies above the buffer used to 431.** The chunked path decoded in
+  place but never made room for more wire bytes; when the 16 KiB buffer
+  filled, the generic "headers don't fit" branch returned `431 Request Header
+  Fields Too Large`. A new `streamReceiveMoreChunked()` decodes as bytes
+  arrive, pushes decoded chunks to the app, and compacts the unconsumed wire
+  tail to the buffer head, so a chunked upload of any size streams through the
+  same fixed-size buffer. `dispatchChunkedStreaming()` starts it from the
+  first full buffer without losing the decoded prefix.
+
+- **`max_request_body` now defaults to `0` (unlimited).** With streaming
+  working, the old 1 MiB default was the next thing to reject a 2 MB upload
+  with `413`. The project goal is to behave like uvicorn and daphne here, so a
+  non-zero value is now opt-in: `0` means unlimited in the Zig checks, the
+  Python default and the CLI (`--max-request-body 0`). RAM stays bounded by
+  the 4/16 KiB read buffer, not by the declared length. An explicit cap is
+  still enforced on Content-Length and incrementally on both chunked and
+  streamed bodies. Request decompression keeps its own 1 MiB zip-bomb cap
+  when the body cap is unlimited.
+
+- **Keep-alive after a streamed body.** Once streaming can complete, the
+  `keepAliveReset()` arithmetic became reachable with a 2 MiB `body_len` and a
+  near-empty `read_total`, which underflowed `leftover`. The streamed offsets
+  are neutralised at completion (and any pipelined tail is preserved for
+  chunked bodies); an app that responds before the body finishes forces
+  `Connection: close` instead of trying to reuse a dirty socket.
+
+- **Zig 0.17.1.** All pins move to the toolchain used on the development
+  system: `scripts/install-zig.sh`, `scripts/build-wheel.sh`,
+  `pyproject.toml`'s cibuildwheel environment, `build.zig.zon`,
+  `build-and-test.yml`, `Dockerfile`, `Dockerfile.production` and `Makefile`.
+  The last three still pinned 0.16.0 despite the 1.13.0 migration; that is
+  fixed here too.
+
+- **Python 3.15 is the primary development interpreter.** 3.15 support has
+  been in the classifiers, cibuildwheel matrix and CI since 1.13.0; 1.14.0
+  makes it the default `.python-version` and Docker build tag, refreshes
+  `uv.lock`, and validates the full suite on CPython 3.15.0. The lock refresh
+  also moves `pydantic-core` to 2.50.5, the first release with cp315 wheels,
+  so `uv sync` no longer needs a Rust toolchain on 3.15.
+
+### Not built — and why
+
+- **A bigger read buffer instead of streaming.** Raising the pool to 2 MiB
+  would make one upload cost 2 MiB of resident memory per active connection
+  and still fail at the next size. Streaming keeps the per-request footprint
+  at the pool tier.
+- **Keeping a default 1 MiB cap.** It converts a working 2 MB upload into a
+  `413` and is not what uvicorn/daphne do. The cap remains available, now
+  explicitly opt-in.
+- **Raising the header ceiling too.** Requests whose *head* exceeds the
+  16 KiB pool still get `431`, which matches uvicorn's default `h11`
+  `max_incomplete_event_size`; the reported failure was body-related and is
+  covered by the changes above.
+- **Free-threaded 3.15 (`cp315t`) wheels.** Not requested and not part of the
+  existing support matrix; the PEP 684 state model would need a separate
+  review before shipping that tag.
+
+
 ## 1.13.0
 
 **Theme: drop Python 3.10, add Python 3.15; migrate the Zig backbone to 0.17.**
