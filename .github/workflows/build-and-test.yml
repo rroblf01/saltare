@@ -34,11 +34,46 @@ jobs:
   # ~1.3-1.5 min. This repo is public so the extra parallel jobs cost zero
   # runner minutes; the ceiling is GitHub's ~20-job concurrency cap, and
   # 12 build jobs + the sdist peak safely under it.
+  # v1.14: the matrix is generated here so macOS rows can be omitted for
+  # push CI. A job-level `if` cannot reference `matrix`, and a static matrix
+  # cannot drop rows conditionally; a setup job is the supported escape.
+  matrix:
+    name: matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          MACOS: ${{ inputs.macos }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          linux = [
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "manylinux", "shard": 1, "pys": "cp311 cp312"},
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "manylinux", "shard": 2, "pys": "cp313 cp314"},
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "manylinux", "shard": 3, "pys": "cp315 cp315t"},
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "musllinux", "shard": 1, "pys": "cp311 cp312"},
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "musllinux", "shard": 2, "pys": "cp313 cp314"},
+              {"os": "ubuntu-latest", "arch": "x86_64", "libc": "musllinux", "shard": 3, "pys": "cp315 cp315t"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "manylinux", "shard": 1, "pys": "cp311 cp312"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "manylinux", "shard": 2, "pys": "cp313 cp314"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "manylinux", "shard": 3, "pys": "cp315 cp315t"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "musllinux", "shard": 1, "pys": "cp311 cp312"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "musllinux", "shard": 2, "pys": "cp313 cp314"},
+              {"os": "ubuntu-24.04-arm", "arch": "aarch64", "libc": "musllinux", "shard": 3, "pys": "cp315 cp315t"},
+          ]
+          macos = [
+              {"os": "macos-15", "arch": "arm64", "libc": "macos", "shard": 1,
+               "pys": "cp311 cp312 cp313 cp314 cp315 cp315t"},
+          ]
+          include = linux + (macos if os.environ.get("MACOS") == "true" else [])
+          print("matrix=" + json.dumps({"include": include}))
+          PY
+
   build_wheels:
     name: wheels ${{ matrix.libc }} ${{ matrix.arch }} s${{ matrix.shard }}
-    # Matrix jobs cannot be removed conditionally, so skip the macOS rows
-    # when the caller opted out. Linux tests still run.
-    if: ${{ inputs.macos || !startsWith(matrix.os, 'macos') }}
+    needs: matrix
     runs-on: ${{ matrix.os }}
     env:
       # Every directory the build reads or writes is declared here, once,
@@ -67,33 +102,7 @@ jobs:
       ZIG_CACHE_DIR: ${{ github.workspace }}/.zig-build-cache
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # 2+2+1 per platform: each job builds at most two wheels, so the
-          # critical path is bounded by two sequential Zig builds instead
-          # of five. `pys` is a space-separated list because CIBW_BUILD
-          # takes space-separated selectors — the build step joins it
-          # there.
-          - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 1, pys: "cp311 cp312" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 3, pys: "cp315 cp315t" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 1, pys: "cp311 cp312" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 3, pys: "cp315 cp315t" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 1, pys: "cp311 cp312" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 3, pys: "cp315 cp315t" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 1, pys: "cp311 cp312" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 3, pys: "cp315 cp315t" }
-          # v1.12: macOS arm64 rejoins the matrix. No macOS x86_64:
-          # negligible demand, and an Intel wheel would need Rosetta or a
-          # separate runner. v1.14: a single shard. Hosted macOS arm64 is
-          # capacity-constrained; multiple shards can sit in the "not
-          # acquired by any runner" queue and be cancelled (runs
-          # 46686939810 / 46691474487). One job builds all wheels under the
-          # same 45-minute step ceiling.
-          - { os: macos-15, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312 cp313 cp314 cp315 cp315t" }
+      matrix: ${{ fromJson(needs.matrix.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
 
