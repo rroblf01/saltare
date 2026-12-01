@@ -79,9 +79,9 @@ jobs:
           # v1.12: macOS arm64 rejoins the matrix (2+2+1 shards like
           # Linux). No macOS x86_64: negligible demand, and an Intel
           # wheel would need Rosetta or a separate runner.
-          - { os: macos-14, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312" }
-          - { os: macos-14, arch: arm64, libc: macos, shard: 2, pys: "cp313 cp314" }
-          - { os: macos-14, arch: arm64, libc: macos, shard: 3, pys: "cp315 cp315t" }
+          - { os: macos-15, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312" }
+          - { os: macos-15, arch: arm64, libc: macos, shard: 2, pys: "cp313 cp314" }
+          - { os: macos-15, arch: arm64, libc: macos, shard: 3, pys: "cp315 cp315t" }
     steps:
       - uses: actions/checkout@v7
 
@@ -352,7 +352,7 @@ jobs:
   test_macos:
     name: test macos arm64 cp${{ matrix.py_short }}
     needs: build_wheels
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
