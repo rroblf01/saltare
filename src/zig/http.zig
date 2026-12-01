@@ -331,7 +331,15 @@ pub fn parse(buf: []const u8, headers_out: []Header) ParseError!Request {
         const name = buf[name_off..][0..name_len];
         const value = buf[value_off..][0..value_len];
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            content_length = std.fmt.parseInt(usize, value, 10) catch return error.InvalidContentLength;
+            const parsed_len = std.fmt.parseInt(usize, value, 10) catch return error.InvalidContentLength;
+            // v1.14: conflicting duplicate Content-Length values are a
+            // request-smuggling vector (RFC 7230 §3.3.2). Reject them;
+            // identical duplicates are harmless and accepted.
+            if (content_length) |old| {
+                if (old != parsed_len) return error.InvalidContentLength;
+            } else {
+                content_length = parsed_len;
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
             if (transferEncodingIsChunked(value)) is_chunked = true;
         }

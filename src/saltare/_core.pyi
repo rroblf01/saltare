@@ -67,6 +67,7 @@ def serve(
     ssl_keyfile_password: str | None = ...,
     inactivity_timeouts: int = ...,
     h2_prior_knowledge: int = ...,
+    listen_fd: int = ...,
 ) -> None: ...
 
 # v1.5 compression metric counters. Atomic state lives in Zig; the

@@ -5009,6 +5009,27 @@ fn startWebSocket(loop: *eventloop.Loop, conn: *Connection) void {
             ) catch line_buf[0..0];
             if (line.len > 0) _ = c.write(2, line.ptr, line.len);
         }
+        if (opened.frames.len >= 9 and
+            std.mem.startsWith(u8, opened.frames, "HTTP/1.1 "))
+        {
+            // v1.14 ASGI Denial Response: the app produced a complete
+            // HTTP response via `websocket.http.response.*`. Send it as
+            // the upgrade rejection instead of a bare 403.
+            if (conn.write_buf.len > 0) conn.allocator.free(conn.write_buf);
+            conn.write_buf = opened.frames;
+            conn.write_pos = 0;
+            conn.response_status = parseStatus(opened.frames);
+            conn.keep_alive = false;
+            conn.state = .writing;
+            conn.armTimer(g_timeouts.write_secs);
+            loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                loop.remove(conn.fd);
+                conn.destroy();
+                return;
+            };
+            doWrite(loop, conn);
+            return;
+        }
         if (opened.frames.len > 0) conn.allocator.free(opened.frames);
         // close_reason + subprotocol + extensions freed by the defer
         // chain above. Don't free here or we'd double-free at return.

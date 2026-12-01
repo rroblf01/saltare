@@ -7,7 +7,7 @@ default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
 Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 540 passed, 2 skipped.
+on Zig 0.17.1: 547 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
@@ -86,11 +86,13 @@ on Zig 0.17.1: 540 passed, 2 skipped.
   the same check, so a spoofed header cannot dodge a per-IP bucket.
 
 - **ASGI extensions and `Date`.** `scope["extensions"]` advertises
-  `http.response.trailers`, `http.response.pathsend` and
-  `http.response.early_hint`; `http.response.pathsend` reuses the zero-copy
-  sendfile path, `http.response.early_hint` emits `103`, and every Python
-  response now has an RFC 7231 `Date` header (formatted once per wall-clock
-  second).
+  `http.response.trailers`, `http.response.pathsend`,
+  `http.response.early_hint` and `websocket.http.response`;
+  `http.response.pathsend` reuses the zero-copy sendfile path,
+  `http.response.early_hint` emits `103`, `websocket.http.response` lets a
+  WebSocket app reject the upgrade with a normal HTTP response (Starlette /
+  Django Channels denial responses), and every Python response now has an
+  RFC 7231 `Date` header (formatted once per wall-clock second).
 
 - **Configurable message caps.** `ws_max_size` replaces the fixed 1 MiB
   WebSocket fragment/outgoing cap with uvicorn's 16 MiB default (0 keeps the
@@ -115,6 +117,24 @@ on Zig 0.17.1: 540 passed, 2 skipped.
 - **HTTP/2 prior knowledge.** `--h2-prior-knowledge` accepts the cleartext
   connection preface without requiring the h2c `Upgrade` dance.
 
+- **Reload watcher.** `--reload` now uses Linux inotify (via libc, no new
+  dependency) and falls back to the original polling snapshot on macOS /
+  filesystems without inotify. New directories are watched as they appear.
+
+- **Gunicorn worker.** `saltare.workers.SaltareWorker` lets an existing
+  gunicorn supervisor own the listening socket: saltare serves on gunicorn's
+  inherited fd with `workers=1`. `pip install saltare[gunicorn]` pulls the
+  optional dependency.
+
+- **Free-threaded wheels.** `cp315t` joins the cibuildwheel build list and
+  the Linux / macOS / arm64 test matrices, so free-threaded CPython gets a
+  real wheel instead of falling back to the sdist.
+
+- **Request-smuggling guard.** Conflicting duplicate `Content-Length`
+  headers are now rejected with 400 (identical duplicates still pass);
+  `Transfer-Encoding: chunked` continues to win over `Content-Length`, and
+  malformed chunk sizes stay 400. Covered by `tests/test_v114_smuggling.py`.
+
 ### Not built — and why
 
 - **HTTP/2 stream multiplexing.** h2c upgrade and prior-knowledge both work,
@@ -126,15 +146,12 @@ on Zig 0.17.1: 540 passed, 2 skipped.
   version, client-cert requirements and encrypted-key passwords are wired;
   serving several certificates by `server_name` needs an SNI callback plus a
   context swap, and is deferred.
-- **Zero-downtime reload / inotify.** `--reload` remains the poll-and-respawn
-  supervisor. An inotify watcher and a new-generation worker with
-  `SO_REUSEPORT` would remove the dev-only restart gap; both are larger than
-  the rest of this compatibility batch.
-- **Gunicorn worker class.** Saltare's own pre-fork supervisor covers the
-  `--workers`/`--max-requests` cases; a `gunicorn.workers` adapter would need
-  to inherit gunicorn's listening fd through the C ABI.
-- **Free-threaded `cp315t` wheels.** Building them without a benchmark run
-  would ship an unvalidated ABI; deferred until the RSS/rps numbers exist.
+- **Zero-downtime reload.** `--reload` still SIGTERMs and respawns the dev
+  child (brief gap). A new-generation worker with `SO_REUSEPORT` and a drain
+  of the old one is a separate change.
+- **Free-threaded `cp315t` benchmarking.** Wheels and tests ship, but the
+  RSS/rps comparison against the GIL build is still pending; treat the
+  free-threaded wheel as compatibility, not as a performance recommendation.
 
 - **A bigger read buffer instead of streaming.** Raising the pool to 2 MiB
   would make one upload cost 2 MiB of resident memory per active connection

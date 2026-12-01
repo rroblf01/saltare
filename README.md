@@ -157,7 +157,7 @@ Local time. Drops the v0.15 JSON shape — easier to grep / awk. The format is p
 
 ## Status
 
-> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 540 tests pass.**
+> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 547 tests pass.**
 
 > Earlier release history is in [CHANGELOG.md](CHANGELOG.md), which records each
 > version's decisions — including what was deliberately *not* built and the
@@ -1121,6 +1121,11 @@ Saltare is intentionally close to uvicorn's launcher surface, so migration is mo
 | `--log-level` | `--log-level` |
 | `daphne -b -p` | `saltare --host --port` |
 | `daphne -u PATH` | `saltare --uds PATH` |
+| `gunicorn -k uvicorn.workers.UvicornWorker` | `gunicorn -k saltare.workers.SaltareWorker` (`pip install saltare[gunicorn]`) |
+
+`--reload` uses Linux inotify when available (polling fallback on macOS and
+filesystems without inotify); the gunicorn adapter runs saltare on gunicorn's
+inherited listening fd with `workers=1`, so gunicorn remains the supervisor.
 
 ASGI scope parity added in v1.14:
 

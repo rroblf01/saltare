@@ -195,3 +195,46 @@ def test_early_hint_emits_103_before_final_head() -> None:
     assert data.startswith(b"HTTP/1.1 103 Early Hints\r\n")
     assert b"link: </style.css>; rel=preload; as=style" in data.lower()
     assert b"HTTP/1.1 200 OK" in data
+
+
+async def _ws_denial_app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await _lifespan(receive, send)
+        return
+    assert scope["type"] == "websocket"
+    await receive()
+    await send({
+        "type": "websocket.http.response.start",
+        "status": 403,
+        "headers": [(b"content-type", b"text/plain")],
+    })
+    await send({
+        "type": "websocket.http.response.body",
+        "body": b"denied by app",
+        "more_body": False,
+    })
+
+
+def test_websocket_http_response_denial() -> None:
+    port = _free_port()
+    _serve_in_background(_ws_denial_app, port)
+    deadline = 5.0 * _TIMING_FACTOR
+    with socket.create_connection(("127.0.0.1", port), timeout=deadline) as sock:
+        sock.sendall(
+            b"GET /ws HTTP/1.1\r\n"
+            b"Host: x\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"\r\n"
+        )
+        sock.settimeout(deadline)
+        data = b""
+        while b"denied by app" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    assert data.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+    assert b"denied by app" in data

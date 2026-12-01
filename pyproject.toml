@@ -82,6 +82,11 @@ dev = [
 django = [
     "django>=4.2",
 ]
+# `pip install saltare[gunicorn]` pulls the optional gunicorn worker adapter:
+# `gunicorn -k saltare.workers.SaltareWorker -b 127.0.0.1:8000 main:app`.
+gunicorn = [
+    "gunicorn>=21",
+]
 
 [tool.scikit-build]
 minimum-version = "0.11"
@@ -92,7 +97,7 @@ wheel.packages = ["src/saltare"]
 wheel.exclude = ["**/*.zig", "**/*.zon"]
 
 [tool.cibuildwheel]
-build = ["cp311-*", "cp312-*", "cp313-*", "cp314-*", "cp315-*"]
+build = ["cp311-*", "cp312-*", "cp313-*", "cp314-*", "cp315-*", "cp315t-*"]
 # v1.5: keep PyPy / win32 / i686 out, but ship musllinux too.
 skip = ["pp*", "*-win32", "*_i686"]
 build-verbosity = 1

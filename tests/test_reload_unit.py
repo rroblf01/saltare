@@ -265,3 +265,34 @@ class TestDefaults:
 
     def test_poll_secs_default(self):
         assert R._DEFAULT_POLL_SECS == 0.5
+
+
+# ===================================================================
+# inotify watcher (v1.14; Linux only, polling fallback elsewhere)
+# ===================================================================
+
+
+@pytest.mark.skipif(not os.uname().sysname.startswith("Linux"), reason="inotify is Linux-only")
+class TestInotify:
+    def test_detects_matching_file_creation(self, tmp_path):
+        watcher = R._make_inotify((str(tmp_path),), ("*.py",), ())
+        assert watcher is not None
+        try:
+            assert watcher.wait(0.1) is False
+            (tmp_path / "app.py").write_text("x = 1\n")
+            assert watcher.wait(1.0) is True
+        finally:
+            watcher.close()
+
+    def test_ignores_excluded_paths(self, tmp_path):
+        watcher = R._make_inotify(
+            (str(tmp_path),), ("*.py",), ("*/__pycache__/*",),
+        )
+        assert watcher is not None
+        try:
+            cache = tmp_path / "__pycache__"
+            cache.mkdir()
+            (cache / "app.py").write_text("x = 1\n")
+            assert watcher.wait(0.3) is False
+        finally:
+            watcher.close()

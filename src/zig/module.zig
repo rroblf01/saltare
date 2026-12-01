@@ -233,10 +233,11 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     var ssl_key_password_z: [*c]const u8 = null;
     var inactivity_timeouts_flag: c_int = 1;
     var h2_prior_knowledge_flag: c_int = 0;
+    var inherited_fd: c_int = -1;
 
     if (py.PyArg_ParseTuple(
         args,
-        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizzizii",
+        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizziziii",
         &app,
         &host_z,
         &port,
@@ -302,6 +303,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         &ssl_key_password_z,
         &inactivity_timeouts_flag,
         &h2_prior_knowledge_flag,
+        &inherited_fd,
     ) == 0) {
         return null;
     }
@@ -456,7 +458,8 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     // Single-worker path. Identical to v0.18 except `inherited_listen_fd`
     // is now an explicit `null` instead of an absent argument.
     setProcName("saltare");
-    return runSingleWorker(app.?, host, port, both_set, tls_ctx, timeouts, limits, obs, uds_path, null, ktls_flag != 0);
+    const single_fd: ?c_int = if (inherited_fd >= 0) inherited_fd else null;
+    return runSingleWorker(app.?, host, port, both_set, tls_ctx, timeouts, limits, obs, uds_path, single_fd, ktls_flag != 0);
 }
 
 /// Run lifespan + I/O loop + lifespan-shutdown in this process. Used for

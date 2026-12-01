@@ -296,6 +296,7 @@ jobs:
           # only break on one interpreter. Two more jobs is a cheap price
           # for not shipping untested wheels.
           - { python-version: "3.15", py_short: "315" }
+          - { python-version: "3.15t", py_short: "315t" }
           - { python-version: "3.11", py_short: "311" }
           - { python-version: "3.12", py_short: "312" }
           - { python-version: "3.13", py_short: "313" }
@@ -357,6 +358,7 @@ jobs:
       matrix:
         include:
           - { python-version: "3.15", py_short: "315" }
+          - { python-version: "3.15t", py_short: "315t" }
           - { python-version: "3.11", py_short: "311" }
           - { python-version: "3.12", py_short: "312" }
           - { python-version: "3.13", py_short: "313" }
@@ -416,6 +418,7 @@ jobs:
       matrix:
         include:
           - { python-version: "3.15", py_short: "315" }
+          - { python-version: "3.15t", py_short: "315t" }
           - { python-version: "3.11", py_short: "311" }
           - { python-version: "3.12", py_short: "312" }
           - { python-version: "3.13", py_short: "313" }

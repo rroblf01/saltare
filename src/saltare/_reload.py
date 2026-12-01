@@ -123,6 +123,120 @@ def _spawn(env: dict[str, str]) -> subprocess.Popen[bytes]:
     return subprocess.Popen([sys.executable, *sys.argv], env=env)
 
 
+# ---------------------------------------------------------------------------
+# v1.14: inotify watcher with a polling fallback.
+#
+# The old supervisor re-walked the whole tree every 0.5 s. That is cheap
+# for small projects but scales linearly with file count and misses
+# sub-second edit bursts between polls. Linux gives us inotify for free
+# through libc (no third-party dependency); macOS/containers without
+# inotify keep the original snapshot loop.
+# ---------------------------------------------------------------------------
+
+_IN_MODIFY = 0x00000002
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_IGNORED = 0x00008000
+_IN_ISDIR = 0x40000000
+_IN_NONBLOCK = 0o4000
+_IN_CLOEXEC = 0o2000000
+_IN_MASK = (
+    _IN_MODIFY | _IN_ATTRIB | _IN_CLOSE_WRITE
+    | _IN_MOVED_FROM | _IN_MOVED_TO | _IN_CREATE | _IN_DELETE
+    | _IN_DELETE_SELF | _IN_MOVE_SELF
+)
+
+
+class _InotifyWatcher:
+    def __init__(self, dirs, includes, excludes):
+        import ctypes
+        import struct
+
+        self._struct = struct
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.inotify_init1.argtypes = [ctypes.c_int]
+        self._libc.inotify_init1.restype = ctypes.c_int
+        self._libc.inotify_add_watch.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32,
+        ]
+        self._libc.inotify_add_watch.restype = ctypes.c_int
+        self._fd = self._libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
+        if self._fd < 0:
+            raise OSError("inotify_init1 failed")
+        self._wd_path: dict[int, str] = {}
+        self._includes = includes
+        self._excludes = excludes
+        for d in dirs:
+            self._add_tree(d)
+
+    def _add_tree(self, root: str) -> None:
+        if not os.path.isdir(root):
+            return
+        for dirpath, _dirnames, _filenames in os.walk(root):
+            wd = self._libc.inotify_add_watch(
+                self._fd, os.fsencode(dirpath), _IN_MASK
+            )
+            if wd >= 0:
+                self._wd_path[wd] = dirpath
+
+    def wait(self, timeout: float) -> bool:
+        import select
+        try:
+            ready, _, _ = select.select([self._fd], [], [], max(0.05, timeout))
+        except InterruptedError:
+            return False
+        if not ready:
+            return False
+        try:
+            data = os.read(self._fd, 65536)
+        except BlockingIOError:
+            return False
+        changed = False
+        off = 0
+        while off + 16 <= len(data):
+            wd, mask, _cookie, name_len = self._struct.unpack_from(
+                "iIII", data, off
+            )
+            off += 16
+            name = data[off:off + name_len].split(b"\0", 1)[0]
+            off += name_len
+            base = self._wd_path.get(wd, "")
+            path = os.path.join(base, os.fsdecode(name)) if name else base
+            if mask & _IN_ISDIR and mask & (_IN_CREATE | _IN_MOVED_TO):
+                self._add_tree(path)
+            if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+                self._wd_path.pop(wd, None)
+            if not path:
+                continue
+            if not _matches(path, self._includes):
+                continue
+            if _matches(path, self._excludes):
+                continue
+            changed = True
+        return changed
+
+    def close(self) -> None:
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+def _make_inotify(dirs, includes, excludes) -> _InotifyWatcher | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        return _InotifyWatcher(dirs, includes, excludes)
+    except Exception:
+        return None
+
+
 def _terminate(child: subprocess.Popen[bytes], grace_secs: float = 5.0) -> None:
     """SIGTERM the child + wait. SIGKILL if it doesn't exit in `grace_secs`.
     Mirrors the saltare-in-prod shutdown pattern: signal → drain →
@@ -161,11 +275,28 @@ def supervise(
     normal use — the child is what serves traffic."""
     env = os.environ.copy()
     env[_RELOAD_ENV_FLAG] = "1"
-    snap = _snapshot(reload_dirs, includes, excludes)
-    sys.stderr.write(
-        f"saltare reload: watching {len(snap)} file(s) under "
-        f"{', '.join(reload_dirs)} (poll {poll_secs}s)\n"
-    )
+    watcher = _make_inotify(reload_dirs, includes, excludes)
+    if watcher is not None:
+        def wait_for_change() -> bool:
+            return watcher.wait(poll_secs)
+
+        sys.stderr.write(
+            f"saltare reload: watching {', '.join(reload_dirs)} (inotify)\n"
+        )
+    else:
+        snap = _snapshot(reload_dirs, includes, excludes)
+
+        def wait_for_change() -> bool:
+            nonlocal snap
+            new_snap = _snapshot(reload_dirs, includes, excludes)
+            changed = bool(_diff(snap, new_snap))
+            snap = new_snap
+            return changed
+
+        sys.stderr.write(
+            f"saltare reload: watching {len(snap)} file(s) under "
+            f"{', '.join(reload_dirs)} (poll {poll_secs}s)\n"
+        )
     child = _spawn(env)
 
     # Forward SIGTERM (systemd / docker / k8s graceful shutdown) to the
@@ -186,7 +317,7 @@ def supervise(
     last_exit = 0
     try:
         while True:
-            time.sleep(poll_secs)
+            changed = wait_for_change()
             if child.poll() is not None:
                 last_exit = child.returncode
                 if last_exit not in (0, -signal.SIGTERM, -signal.SIGINT):
@@ -196,34 +327,23 @@ def supervise(
                     )
                     # Wait for a code change before respawning so a
                     # syntax-error crash doesn't restart-loop the screen.
-                    while True:
-                        time.sleep(poll_secs)
-                        new_snap = _snapshot(reload_dirs, includes, excludes)
-                        if _diff(snap, new_snap):
-                            snap = new_snap
-                            break
+                    while not wait_for_change():
+                        pass
                 _purge_pycache(reload_dirs)
                 child = _spawn(env)
                 continue
-            new_snap = _snapshot(reload_dirs, includes, excludes)
-            changed = _diff(snap, new_snap)
             if changed:
-                head = changed[:3]
-                tail = "" if len(changed) <= 3 else f" (+{len(changed) - 3} more)"
-                sys.stderr.write(
-                    f"saltare reload: change detected in "
-                    f"{', '.join(os.path.basename(p) for p in head)}{tail}; "
-                    f"restarting\n"
-                )
+                sys.stderr.write("saltare reload: change detected; restarting\n")
                 _terminate(child)
                 _purge_pycache(reload_dirs)
                 child = _spawn(env)
-                snap = new_snap
     except KeyboardInterrupt:
         sys.stderr.write("saltare reload: shutting down\n")
         _terminate(child)
         return last_exit
     finally:
+        if watcher is not None:
+            watcher.close()
         # Belt and braces — always clean up the child on exit.
         if child.poll() is None:
             _terminate(child)

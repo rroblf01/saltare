@@ -159,6 +159,7 @@ def run(
     ssl_keyfile_password: str | None = None,
     inactivity_timeouts: bool = True,
     h2_prior_knowledge: bool = False,
+    listen_fd: int = -1,
 ) -> None:
     """Run an ASGI application under saltare.
 
@@ -450,4 +451,5 @@ def run(
         ssl_keyfile_password,
         int(bool(inactivity_timeouts)),
         int(bool(h2_prior_knowledge)),
+        int(listen_fd),
     )

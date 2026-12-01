@@ -685,6 +685,7 @@ _SCOPE_EXTENSIONS: dict[str, Any] = {
     "http.response.trailers": {},
     "http.response.pathsend": {},
     "http.response.early_hint": {},
+    "websocket.http.response": {},
 }
 
 # v1.2: pre-built wire-format byte constants. Each response used to rebuild
@@ -1111,6 +1112,9 @@ class _WsState:
         # never closed by the app pre-accept (just no `websocket.accept`).
         "close_code",
         "close_reason",
+        # v1.14 ASGI WebSocket Denial Response extension.
+        "_denial_status",
+        "_denial_headers",
     )
 
     def __init__(self, app: Any, scope: dict[str, Any]) -> None:
@@ -1134,6 +1138,8 @@ class _WsState:
         self.closed: bool = False
         self.close_code: int = 0
         self.close_reason: str = ""
+        self._denial_status: int = 0
+        self._denial_headers: list[tuple[bytes, bytes]] = []
 
         async def receive() -> dict[str, Any]:
             return await self.recv_queue.get()
@@ -1151,6 +1157,30 @@ class _WsState:
 
         async def send(message: dict[str, Any]) -> None:
             mtype = message.get("type")
+            if mtype == "websocket.http.response.start":
+                # ASGI WebSocket Denial Response (v1.14): the app rejects
+                # the upgrade with a normal HTTP response instead of a
+                # bare 403. Start/bodies are buffered then emitted by the
+                # synthetic body handler below.
+                self._denial_status = int(message.get("status", 403))
+                self._denial_headers = list(message.get("headers", []))
+                # A denial response supersedes any earlier close frame.
+                self.outgoing.clear()
+                self.outgoing_bytes = 0
+                return
+            if mtype == "websocket.http.response.body":
+                body = message.get("body", b"")
+                if isinstance(body, str):
+                    body = body.encode()
+                self.outgoing.append(_build_wire(
+                    self._denial_status or 403,
+                    self._denial_headers,
+                    bytes(body),
+                    keep_alive=False,
+                ))
+                self.outgoing_bytes += len(self.outgoing[-1])
+                self.closed = True
+                return
             if mtype == "websocket.accept":
                 self.accepted = True
                 # ASGI 2.x: app may pick a subprotocol from the list the
