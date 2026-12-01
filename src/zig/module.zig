@@ -564,8 +564,15 @@ var g_worker_ctx: ?*WorkerCtx = null;
 /// need a module import cycle.
 fn spawnWorker(index: u32) c.pid_t {
     const ctx = g_worker_ctx orelse return -1;
+    // The master releases the GIL before entering `master.manage()`; a
+    // respawn can therefore arrive with no thread state. Acquire it before
+    // forking so the child's `bridge.init` / lifespan calls are legal.
+    const gil = py.PyGILState_Ensure();
     const pid = c.fork();
-    if (pid != 0) return pid;
+    if (pid != 0) {
+        py.PyGILState_Release(gil);
+        return pid;
+    }
 
     if (comptime builtin.os.tag == .linux) {
         _ = prctl(PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0));
