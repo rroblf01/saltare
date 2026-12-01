@@ -589,7 +589,7 @@ Request decompression:
 
 - Triggered when `Content-Encoding: gzip` is the sole encoding (case-insensitive). Other encodings pass through unchanged.
 - Only fires for non-streaming bodies (full body buffered before dispatch). Streaming gzipped uploads are passed raw — the streaming path sees compressed bytes.
-- The decompressed body is capped at `max_request_body`; over-cap returns `413 Payload Too Large` immediately. Zip-bomb defense — a 1 KiB gzipped payload that decompresses to 1 GiB never makes it past the dispatcher.
+- The decompressed body is capped at `max_request_body` when that is non-zero; with the v1.14 default (`0`, unlimited) decompression keeps its own 1 MiB cap. Over-cap returns `413 Payload Too Large` immediately. Zip-bomb defense — a 1 KiB gzipped payload that decompresses to 1 GiB never makes it past the dispatcher.
 - The `Content-Encoding` header is stripped from `scope["headers"]` after decompression.
 
 ### Request size hardening — 414 / 431 (v1.4)
@@ -648,11 +648,11 @@ saltare.run(
     app,
     max_concurrent_connections=1024,    # accepted sockets held open at once
     max_keepalive_requests=1000,        # requests per keep-alive conn before close
-    max_request_body=1024 * 1024,       # bytes; oversize gets 413
+    max_request_body=0,                 # bytes; 0 = unlimited (default)
 )
 ```
 
-CLI flags: `--max-concurrent-connections`, `--max-keepalive-requests`, `--max-request-body`. Defaults match the values above. `Expect: 100-continue` is honoured automatically (the interim response is written before the body is read, except when the declared `Content-Length` already exceeds `max_request_body` — in which case the client gets a 413 directly). In v0.13 the read buffer (16 KiB) is the practical hard ceiling for `max_request_body`; request-body streaming for larger bodies lands in a follow-up.
+CLI flags: `--max-concurrent-connections`, `--max-keepalive-requests`, `--max-request-body`. `max_request_body` defaults to `0` (unlimited), matching uvicorn and daphne: a declared body larger than the read buffer is streamed to the app in chunks, so RAM stays bounded by the 4/16 KiB pool buffer rather than by the upload size. Set it to a non-zero byte count to make oversize declarations a `413`; the cap is re-checked incrementally during both Content-Length and chunked streaming. `Expect: 100-continue` is honoured automatically (the interim response is written before the body is read, except when an explicit `max_request_body` already rejects the declared length — in which case the client gets a 413 directly). Request decompression keeps its own 1 MiB zip-bomb cap when `max_request_body` is 0.
 
 ### Connection lifecycle caps
 

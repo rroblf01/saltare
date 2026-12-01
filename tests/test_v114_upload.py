@@ -12,6 +12,9 @@ hung until the client timed out. These tests pin the whole path:
   - a large body after a completed keep-alive request on the same socket
   - Expect: 100-continue with a large body
   - an explicit max_request_body still rejecting an oversize body with 413
+
+All large-body cases run with the v1.14 default (`max_request_body=0`,
+unlimited), so they also pin the uvicorn/daphne-compatible default.
 """
 
 from __future__ import annotations
@@ -124,7 +127,7 @@ def _post(port: int, body: bytes, *, extra_headers: bytes = b"") -> tuple[int, b
 
 def test_body_just_above_read_buffer_is_accepted() -> None:
     port = _free_port()
-    _serve_in_background(_upload_app, port, max_request_body=4 * 1024 * 1024)
+    _serve_in_background(_upload_app, port)
 
     status, body = _post(port, b"x" * (16 * 1024 + 1))
     assert status == 200
@@ -133,7 +136,7 @@ def test_body_just_above_read_buffer_is_accepted() -> None:
 
 def test_two_megabyte_body_is_accepted() -> None:
     port = _free_port()
-    _serve_in_background(_upload_app, port, max_request_body=4 * 1024 * 1024)
+    _serve_in_background(_upload_app, port)
 
     status, body = _post(port, b"x" * _BODY_BYTES)
     assert status == 200
@@ -142,7 +145,7 @@ def test_two_megabyte_body_is_accepted() -> None:
 
 def test_two_megabyte_chunked_body_is_accepted() -> None:
     port = _free_port()
-    _serve_in_background(_upload_app, port, max_request_body=4 * 1024 * 1024)
+    _serve_in_background(_upload_app, port)
 
     deadline = 10.0 * _TIMING_FACTOR
     chunk = b"x" * (64 * 1024)
@@ -169,7 +172,7 @@ def test_two_megabyte_chunked_body_is_accepted() -> None:
 
 def test_large_body_after_keepalive_request() -> None:
     port = _free_port()
-    _serve_in_background(_upload_app, port, max_request_body=4 * 1024 * 1024)
+    _serve_in_background(_upload_app, port)
     deadline = 10.0 * _TIMING_FACTOR
 
     with socket.create_connection(("127.0.0.1", port), timeout=deadline) as sock:
@@ -191,9 +194,40 @@ def test_large_body_after_keepalive_request() -> None:
     assert response == b"got " + str(_BODY_BYTES).encode("ascii") + b" bytes"
 
 
+def test_large_body_keepalive_then_next_request() -> None:
+    """Streaming a body must leave kept-alive connections reusable.
+
+    v1.14 reset the streamed offsets when the body completes; otherwise
+    `keepAliveReset` computed `leftover = read_total - (body_offset +
+    body_len)` with a 2 MiB `body_len` and wrapped, corrupting the buffer.
+    """
+    port = _free_port()
+    _serve_in_background(_upload_app, port)
+    deadline = 10.0 * _TIMING_FACTOR
+    body = b"x" * _BODY_BYTES
+
+    with socket.create_connection(("127.0.0.1", port), timeout=deadline) as sock:
+        sock.sendall(
+            b"POST /upload HTTP/1.1\r\n"
+            b"Host: x\r\n"
+            b"Connection: keep-alive\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"\r\n"
+        )
+        sock.sendall(body)
+        status, response = _read_response(sock, deadline)
+        assert status == 200
+        assert response == b"got " + str(_BODY_BYTES).encode("ascii") + b" bytes"
+
+        sock.sendall(b"GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        status, response = _read_response(sock, deadline)
+    assert status == 200
+    assert response == b"got 0 bytes"
+
+
 def test_expect_100_continue_with_large_body() -> None:
     port = _free_port()
-    _serve_in_background(_upload_app, port, max_request_body=4 * 1024 * 1024)
+    _serve_in_background(_upload_app, port)
     deadline = 10.0 * _TIMING_FACTOR
     body = b"x" * _BODY_BYTES
 

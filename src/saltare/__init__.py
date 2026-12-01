@@ -80,7 +80,7 @@ def run(
     write_timeout: int = 30,
     max_concurrent_connections: int = 1024,
     max_keepalive_requests: int = 1000,
-    max_request_body: int = 1024 * 1024,
+    max_request_body: int = 0,
     shutdown_timeout: int = 30,
     uds_path: str | None = None,
     metrics_path: str | None = None,
@@ -176,9 +176,13 @@ def run(
         max_request_body     — declared body size (Content-Length, or the
                                final decoded length for chunked) that the
                                server will accept; oversize requests get
-                               a 413. Bounded by the read-buffer size in
-                               v0.13 (request-body streaming lifts that
-                               in a later milestone).
+                               a 413. 0 (the default since v1.14) means
+                               unlimited, matching uvicorn/daphne: bodies
+                               larger than the read buffer stream through
+                               it, so RAM stays bounded by the buffer and
+                               not by the declared length. Request
+                               decompression keeps its own 1 MiB zip-bomb
+                               cap when this is 0.
 
     Apps using the `Expect: 100-continue` request header are honoured
     automatically: the interim response is written as soon as headers

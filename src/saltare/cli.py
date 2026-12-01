@@ -232,8 +232,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--max-request-body",
         type=int,
-        default=1024 * 1024,
-        help="largest request body (in bytes) the server will accept",
+        default=0,
+        help="largest request body in bytes (0 = unlimited; default)",
     )
     parser.add_argument(
         "--shutdown-timeout",

@@ -387,13 +387,12 @@ pub const Observability = struct {
 /// upper bound under adversarial load. Set by `run()`; checked at accept
 /// time, parse time, and keep-alive reset.
 pub const Limits = struct {
-    /// Maximum declared body size for a single HTTP request, in bytes. A
-    /// `Content-Length` (or end-of-chunked-decode) larger than this gets a
-    /// 413 response and the connection is closed. Defaults to 1 MiB; in
-    /// v0.13 the read buffer (16 KiB) is the practical hard ceiling
-    /// regardless of this value — request body streaming lifts that in a
-    /// later milestone.
-    max_request_body: usize = 1024 * 1024,
+    /// Maximum declared body size for a single HTTP request, in bytes.
+    /// 0 (the default since v1.14) means unlimited, matching uvicorn and
+    /// daphne; RAM stays bounded by the streaming buffer, not by the
+    /// declared length. A non-zero value makes a `Content-Length` (or
+    /// end-of-chunked-decode) larger than it a 413.
+    max_request_body: usize = 0,
     /// Maximum number of accepted connections held open at once. Beyond
     /// this we accept the kernel's connection (we have to, to drain the
     /// listen backlog) and immediately close it; client sees a TCP RST.
@@ -4115,7 +4114,7 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
                     conn.chunk_decoded = 0;
                 } else {
                     conn.body_len = req.content_length orelse 0;
-                    if (conn.body_len > g_limits.max_request_body) {
+                    if (g_limits.max_request_body > 0 and conn.body_len > g_limits.max_request_body) {
                         sendStatus(loop, conn, 413, "Content Too Large");
                         return;
                     }
@@ -4214,7 +4213,7 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
                     // For chunked we can't know the final size up-front;
                     // bound the in-progress decoded length against the cap
                     // so a slow drip-stream can't exceed our budget.
-                    if (conn.chunk_decoded > g_limits.max_request_body) {
+                    if (g_limits.max_request_body > 0 and conn.chunk_decoded > g_limits.max_request_body) {
                         sendStatus(loop, conn, 413, "Content Too Large");
                         return;
                     }
@@ -4222,7 +4221,7 @@ fn doReadHttp(loop: *eventloop.Loop, conn: *Connection) void {
                 },
                 .done => {
                     conn.body_len = conn.chunk_decoded;
-                    if (conn.body_len > g_limits.max_request_body) {
+                    if (g_limits.max_request_body > 0 and conn.body_len > g_limits.max_request_body) {
                         sendStatus(loop, conn, 413, "Content Too Large");
                         return;
                     }
@@ -4326,7 +4325,7 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
             conn.body_streaming_consumed += chunk.len;
             conn.read_total = 0;
             // Apply enforced cap.
-            if (conn.body_streaming_consumed > g_limits.max_request_body) {
+            if (g_limits.max_request_body > 0 and conn.body_streaming_consumed > g_limits.max_request_body) {
                 if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
                 return sendStatus(loop, conn, 413, "Content Too Large");
             }
@@ -4339,6 +4338,12 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
                 conn.dispatch_active = !tick.done;
                 conn.state = .writing;
                 conn.body_streaming = false;
+                // `tick.chunks` also carries the normal final response once
+                // the body is complete; only an early response (body still
+                // arriving) forces the connection to close.
+                if (expected_more) conn.keep_alive = false;
+                conn.body_offset = 0;
+                conn.body_len = 0;
                 conn.armTimer(g_timeouts.write_secs);
                 loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
                     loop.remove(conn.fd);
@@ -4352,6 +4357,12 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
             if (!expected_more) {
                 // Body fully delivered; switch to writing/stalled.
                 conn.body_streaming = false;
+                // The read buffer holds nothing past the body, so neutralise
+                // the offsets keepAliveReset would otherwise use to compute
+                // `leftover` (v1.14: streaming no longer hangs, which is
+                // what used to hide this underflow).
+                conn.body_offset = 0;
+                conn.body_len = 0;
                 conn.state = .writing;
                 conn.armTimer(g_timeouts.write_secs);
                 loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
@@ -4394,7 +4405,7 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
         };
         conn.body_streaming_consumed = next_consumed;
         conn.read_total = 0;
-        if (conn.body_streaming_consumed > g_limits.max_request_body) {
+        if (g_limits.max_request_body > 0 and conn.body_streaming_consumed > g_limits.max_request_body) {
             if (tick.chunks.len > 0) conn.allocator.free(tick.chunks);
             return sendStatus(loop, conn, 413, "Content Too Large");
         }
@@ -4406,6 +4417,10 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
             conn.dispatch_active = !tick.done;
             conn.state = .writing;
             conn.body_streaming = false;
+            // Early response: the unread body leaves the connection dirty.
+            if (more_body) conn.keep_alive = false;
+            conn.body_offset = 0;
+            conn.body_len = 0;
             conn.armTimer(g_timeouts.write_secs);
             loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
                 loop.remove(conn.fd);
@@ -4418,6 +4433,8 @@ fn streamReceiveMore(loop: *eventloop.Loop, conn: *Connection) void {
 
         if (!more_body) {
             conn.body_streaming = false;
+            conn.body_offset = 0;
+            conn.body_len = 0;
             conn.state = .writing;
             conn.armTimer(g_timeouts.write_secs);
             loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
@@ -4487,6 +4504,13 @@ fn streamReceiveMoreChunked(loop: *eventloop.Loop, conn: *Connection) void {
                 conn.dispatch_active = !tick.done;
                 conn.state = .writing;
                 conn.body_streaming = false;
+                // Early response while the body is still arriving: the
+                // socket cannot be reused for another request.
+                if (more_body) conn.keep_alive = false;
+                conn.body_offset = 0;
+                conn.read_total = 0;
+                conn.chunk_consumed = 0;
+                conn.chunk_decoded = 0;
                 conn.armTimer(g_timeouts.write_secs);
                 loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
                     loop.remove(conn.fd);
@@ -4497,8 +4521,15 @@ fn streamReceiveMoreChunked(loop: *eventloop.Loop, conn: *Connection) void {
                 return;
             }
             if (!more_body) {
+                // Drop the decoded prefix, keep any pipelined wire tail.
+                const tail_len = conn.read_total - conn.chunk_consumed;
+                std.mem.copyForwards(u8, data[0..tail_len], data[conn.chunk_consumed..conn.read_total]);
+                conn.read_total = tail_len;
                 conn.body_len = conn.body_streaming_consumed;
                 conn.body_streaming = false;
+                conn.body_offset = 0;
+                conn.chunk_consumed = 0;
+                conn.chunk_decoded = 0;
                 conn.state = .writing;
                 conn.armTimer(g_timeouts.write_secs);
                 loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
@@ -5723,14 +5754,14 @@ fn tryParsePipelined(loop: *eventloop.Loop, conn: *Connection) void {
                 &conn.chunk_decoded,
             )) {
                 .needs_more => {
-                    if (conn.chunk_decoded > g_limits.max_request_body) {
+                    if (g_limits.max_request_body > 0 and conn.chunk_decoded > g_limits.max_request_body) {
                         sendStatus(loop, conn, 413, "Content Too Large");
                         return;
                     }
                 },
                 .done => {
                     conn.body_len = conn.chunk_decoded;
-                    if (conn.body_len > g_limits.max_request_body) {
+                    if (g_limits.max_request_body > 0 and conn.body_len > g_limits.max_request_body) {
                         sendStatus(loop, conn, 413, "Content Too Large");
                         return;
                     }
@@ -5740,7 +5771,7 @@ fn tryParsePipelined(loop: *eventloop.Loop, conn: *Connection) void {
             }
         } else {
             conn.body_len = req.content_length orelse 0;
-            if (conn.body_len > g_limits.max_request_body) {
+            if (g_limits.max_request_body > 0 and conn.body_len > g_limits.max_request_body) {
                 sendStatus(loop, conn, 413, "Content Too Large");
                 return;
             }

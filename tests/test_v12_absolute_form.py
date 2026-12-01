@@ -77,7 +77,7 @@ async def _echo_target_app(scope, receive, send):
     await send({"type": "http.response.body", "body": body})
 
 
-def _serve() -> int:
+def _serve(**kwargs) -> int:
     """Spawns a server and returns its port.
 
     Per-test rather than module-scoped: the autouse fixture in
@@ -92,7 +92,7 @@ def _serve() -> int:
     threading.Thread(
         target=run,
         args=(_echo_target_app,),
-        kwargs={"host": "127.0.0.1", "port": port},
+        kwargs={"host": "127.0.0.1", "port": port, **kwargs},
         daemon=True,
     ).start()
     deadline = time.monotonic() + 3.0 * _TIMING_FACTOR
@@ -292,6 +292,6 @@ def test_oversized_uri_returns_431_not_a_reset() -> None:
 def test_body_too_large_still_returns_413() -> None:
     """Guard against the drain swallowing the neighbouring status codes:
     a declared body over the cap is 413 and must not become 431."""
-    port = _serve()
+    port = _serve(max_request_body=1024 * 1024)
     status, _ = _raw(port, "/", extra="Content-Length: 999999999\r\n")
     assert status == 413

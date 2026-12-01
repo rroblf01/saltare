@@ -178,7 +178,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     var write_to: c_uint = 30;
     var max_concurrent: c_uint = 1024;
     var max_keepalive: c_uint = 1000;
-    var max_body: c_ulonglong = 1024 * 1024;
+    var max_body: c_ulonglong = 0;
     var shutdown_to: c_uint = 30;
     var uds_path_z: [*c]const u8 = null;
     var metrics_path_z: [*c]const u8 = null;
