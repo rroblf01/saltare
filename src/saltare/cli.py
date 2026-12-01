@@ -337,6 +337,11 @@ def main(argv: list[str] | None = None) -> None:
         help="recycle each worker after N requests (0 = never; like gunicorn's max-requests)",
     )
     parser.add_argument(
+        "--reuse-port",
+        action="store_true",
+        help="set SO_REUSEPORT so two generations can share the port (zero-downtime reload)",
+    )
+    parser.add_argument(
         "--respawn-workers",
         action="store_true",
         help="respawn a crashed worker instead of shutting the whole cluster down",
@@ -857,4 +862,5 @@ def main(argv: list[str] | None = None) -> None:
         inactivity_timeouts=not args.no_inactivity_timeouts,
         h2_prior_knowledge=args.h2_prior_knowledge,
         ssl_sni_certs=_sni_certs or None,
+        reuse_port=args.reuse_port,
     )

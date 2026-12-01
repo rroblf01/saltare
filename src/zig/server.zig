@@ -488,6 +488,9 @@ pub const Limits = struct {
     inactivity_timeouts: bool = true,
     /// v1.14: accept an HTTP/2 connection preface without the h2c upgrade.
     h2_prior_knowledge: bool = false,
+    /// v1.15: set SO_REUSEPORT so a reload generation can bind the same
+    /// address before the old one drains (zero-downtime dev reload).
+    reuse_port: bool = false,
 };
 
 // ---------------------------------------------------------------------------
@@ -787,6 +790,90 @@ var g_limits: Limits = .{};
 /// completed request (access_log). When `metrics_path == null` and
 /// `access_log == false` the v0.14-equivalent fast paths run unchanged.
 var g_obs: Observability = .{};
+
+/// v1.15: TLS parameters retained so SIGHUP can rebuild the context after a
+/// certificate rotation. The strings point into the Python argument tuple and
+/// stay alive for the whole `_core.serve` call.
+const TlsReloadConfig = struct {
+    cert: [*c]const u8,
+    key: [*c]const u8,
+    session_cache_size: u32,
+    ca: [*c]const u8,
+    verify_client: bool,
+    ktls: bool,
+    http2: bool,
+    ciphers: [*c]const u8,
+    min_version: [*c]const u8,
+    cert_reqs: c_int,
+    key_password: [*c]const u8,
+    sni_csv: [*c]const u8,
+};
+var g_tls_reload: ?TlsReloadConfig = null;
+/// Contexts replaced by a SIGHUP reload. Kept alive until shutdown so
+/// in-flight TLS connections can finish handshaking on their original ctx.
+var g_tls_retired: std.ArrayList(*tls.Ctx) = .empty;
+
+pub fn configureTlsReload(
+    cert: [*c]const u8,
+    key: [*c]const u8,
+    session_cache_size: u32,
+    ca: [*c]const u8,
+    verify_client: bool,
+    ktls: bool,
+    http2: bool,
+    ciphers: [*c]const u8,
+    min_version: [*c]const u8,
+    cert_reqs: c_int,
+    key_password: [*c]const u8,
+    sni_csv: [*c]const u8,
+) void {
+    g_tls_reload = .{
+        .cert = cert,
+        .key = key,
+        .session_cache_size = session_cache_size,
+        .ca = ca,
+        .verify_client = verify_client,
+        .ktls = ktls,
+        .http2 = http2,
+        .ciphers = ciphers,
+        .min_version = min_version,
+        .cert_reqs = cert_reqs,
+        .key_password = key_password,
+        .sni_csv = sni_csv,
+    };
+}
+
+/// v1.15: SIGHUP certificate reload. Build a new SSL_CTX from the same
+/// paths; new connections use it immediately, old connections keep the
+/// retired context until shutdown.
+fn reloadTls() void {
+    const cfg = g_tls_reload orelse return;
+    const old = g_tls_ctx orelse return;
+    const new_ctx = tls.newContextSni(
+        cfg.cert,
+        cfg.key,
+        cfg.session_cache_size,
+        cfg.ca,
+        cfg.verify_client,
+        cfg.ktls,
+        cfg.http2,
+        cfg.ciphers,
+        cfg.min_version,
+        cfg.cert_reqs,
+        cfg.key_password,
+        cfg.sni_csv,
+    ) catch |err| {
+        std.log.warn("saltare: SIGHUP TLS reload failed: {s}", .{@errorName(err)});
+        return;
+    };
+    g_tls_retired.append(std.heap.c_allocator, old) catch {
+        tls.freeContext(new_ctx);
+        std.log.warn("saltare: SIGHUP TLS reload failed: out of memory", .{});
+        return;
+    };
+    g_tls_ctx = new_ctx;
+    std.log.info("saltare: SIGHUP reloaded the TLS certificate context", .{});
+}
 
 /// Access-log fd. 2 = stderr (default). When `access_log_path` is set,
 /// run() open()'s the file and stores the fd here. Reset back to 2 on
@@ -2665,13 +2752,13 @@ inline fn unsetenvC(name: [*:0]const u8) c_int {
 /// Public wrapper used by the multi-worker master to bind the listen
 /// socket once before forking. Workers later receive this fd via
 /// `run(..., inherited_listen_fd=fd)`.
-pub fn bindAndListen(host: []const u8, port: u16, uds_path: ?[]const u8) !c_int {
+pub fn bindAndListen(host: []const u8, port: u16, uds_path: ?[]const u8, reuse_port: bool) !c_int {
     if (uds_path) |p| return bindUnixSocket(p);
-    return bindTcpSocket(host, port);
+    return bindTcpSocket(host, port, reuse_port);
 }
 
-fn bindTcpSocket(host: []const u8, port: u16) !c_int {
-    if (isIpv6(host)) return bindTcpSocketV6(host, port);
+fn bindTcpSocket(host: []const u8, port: u16, reuse_port: bool) !c_int {
+    if (isIpv6(host)) return bindTcpSocketV6(host, port, reuse_port);
 
     const addr = try parseIpv4(host, port);
     const fd = socketNonBlock(c.AF_INET, c.SOCK_STREAM, c.IPPROTO_TCP);
@@ -2680,6 +2767,9 @@ fn bindTcpSocket(host: []const u8, port: u16) !c_int {
 
     var yes: c_int = 1;
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int)) != 0) {
+        return error.SetsockoptFailed;
+    }
+    if (reuse_port and c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEPORT, @ptrCast(&yes), @sizeOf(c_int)) != 0) {
         return error.SetsockoptFailed;
     }
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(@TypeOf(addr))) != 0) return error.BindFailed;
@@ -2693,7 +2783,7 @@ fn bindTcpSocket(host: []const u8, port: u16) !c_int {
     return fd;
 }
 
-fn bindTcpSocketV6(host: []const u8, port: u16) !c_int {
+fn bindTcpSocketV6(host: []const u8, port: u16, reuse_port: bool) !c_int {
     const addr = try parseIpv6(host, port);
     const fd = socketNonBlock(c.AF_INET6, c.SOCK_STREAM, c.IPPROTO_TCP);
     if (fd < 0) return error.SocketFailed;
@@ -2701,6 +2791,9 @@ fn bindTcpSocketV6(host: []const u8, port: u16) !c_int {
 
     var yes: c_int = 1;
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, @ptrCast(&yes), @sizeOf(c_int)) != 0) {
+        return error.SetsockoptFailed;
+    }
+    if (reuse_port and c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEPORT, @ptrCast(&yes), @sizeOf(c_int)) != 0) {
         return error.SetsockoptFailed;
     }
     // IPV6_V6ONLY=0 would dual-bind v4/v6 on Linux but the kernel default
@@ -2796,6 +2889,12 @@ pub fn run(
 ) !void {
     g_tls_ctx = tls_ctx;
     defer g_tls_ctx = null;
+    defer {
+        if (g_tls_ctx) |ctx| tls.freeContext(ctx);
+        for (g_tls_retired.items) |ctx| tls.freeContext(ctx);
+        g_tls_retired.clearRetainingCapacity();
+        g_tls_reload = null;
+    }
     // v1.12 (macOS): kernel TLS is Linux-only. Forcing the flag off on
     // Darwin keeps `--ktls` accepted-but-inert there: serveSendfile's
     // existing `!g_ktls_enabled` check 500s sendfile-over-HTTPS instead
@@ -2932,7 +3031,7 @@ pub fn run(
     else if (uds_path) |path|
         try bindUnixSocket(path)
     else
-        try bindTcpSocket(host, port);
+        try bindTcpSocket(host, port, g_limits.reuse_port);
     errdefer if (owns_listen_fd) {
         _ = c.close(listen_fd);
     };
@@ -3064,7 +3163,10 @@ fn serveLoop(listen_fd: c_int) !void {
         // SIGUSR1 stats dump — triggered by the operator via `kill -USR1`.
         // Single-line JSON to stderr; never throws.
         if (g_dump_stats.swap(false, .seq_cst)) dumpStats();
-        if (g_runtime_reload_pending.swap(false, .seq_cst)) reloadRuntimeConfig();
+        if (g_runtime_reload_pending.swap(false, .seq_cst)) {
+            reloadRuntimeConfig();
+            reloadTls();
+        }
 
         // Sweep expired connections. With a 100 ms epoll poll, the worst-
         // case lag past a 1 s deadline is one bucket; granularity of all

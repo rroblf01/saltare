@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import socket
 import ssl
 import subprocess
@@ -224,3 +225,83 @@ def test_sni_selects_the_matching_certificate(tmp_path: Path) -> None:
             with ctx.wrap_socket(raw, server_hostname=name) as tls:
                 got = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
         assert got == sha(expected), name
+
+
+def test_sighup_reloads_the_certificate(tmp_path: Path) -> None:
+    """v1.15: SIGHUP rebuilds the SSL_CTX from the same cert/key paths."""
+    import hashlib
+    import sys
+
+    cert_a, key_a = _generate_named(tmp_path, "a.local")
+    cert_b, key_b = _generate_named(tmp_path, "b.local")
+    server_cert = tmp_path / "server.crt"
+    server_key = tmp_path / "server.key"
+    server_cert.write_bytes(Path(cert_a).read_bytes())
+    server_key.write_bytes(Path(key_a).read_bytes())
+    port = _free_port()
+    src = f"""
+import saltare
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            msg = await receive()
+            if msg["type"] == "lifespan.startup":
+                await send({{"type": "lifespan.startup.complete"}})
+            elif msg["type"] == "lifespan.shutdown":
+                await send({{"type": "lifespan.shutdown.complete"}})
+                return
+    await receive()
+    await send({{"type": "http.response.start", "status": 200,
+                "headers": [(b"content-length", b"2")]}})
+    await send({{"type": "http.response.body", "body": b"ok"}})
+saltare.run(app, host="127.0.0.1", port={port},
+            ssl_certfile={str(server_cert)!r}, ssl_keyfile={str(server_key)!r})
+"""
+    proc = subprocess.Popen([sys.executable, "-c", src],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def sha(path: str) -> str:
+        der = ssl.PEM_cert_to_DER_cert(Path(path).read_text())
+        return hashlib.sha256(der).hexdigest()
+
+    def peer() -> str:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as raw:
+            with ctx.wrap_socket(raw, server_hostname="a.local") as tls:
+                return hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                pytest.fail("TLS reload server exited before binding")
+            try:
+                assert peer() == sha(cert_a)
+                break
+            except (ConnectionRefusedError, socket.timeout, ssl.SSLError, OSError):
+                time.sleep(0.1)
+        else:
+            pytest.fail("TLS reload server never became ready")
+
+        server_cert.write_bytes(Path(cert_b).read_bytes())
+        server_key.write_bytes(Path(key_b).read_bytes())
+        proc.send_signal(signal.SIGHUP)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                if peer() == sha(cert_b):
+                    break
+            except (ConnectionRefusedError, socket.timeout, ssl.SSLError, OSError):
+                pass
+            time.sleep(0.1)
+        else:
+            pytest.fail("SIGHUP did not reload the certificate")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()

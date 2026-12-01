@@ -69,6 +69,7 @@ def serve(
     h2_prior_knowledge: int = ...,
     listen_fd: int = ...,
     ssl_sni_certs: str | None = ...,
+    reuse_port: int = ...,
 ) -> None: ...
 
 # v1.5 compression metric counters. Atomic state lives in Zig; the

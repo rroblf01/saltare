@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import Any
 
@@ -161,6 +162,7 @@ def run(
     h2_prior_knowledge: bool = False,
     listen_fd: int = -1,
     ssl_sni_certs: list[tuple[str, str, str]] | None = None,
+    reuse_port: bool = False,
 ) -> None:
     """Run an ASGI application under saltare.
 
@@ -468,4 +470,5 @@ def run(
         int(bool(h2_prior_knowledge)),
         int(listen_fd),
         _sni_csv,
+        int(bool(reuse_port) or os.environ.get("SALTARE_REUSE_PORT") == "1"),
     )

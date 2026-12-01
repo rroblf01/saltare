@@ -7,7 +7,7 @@ default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
 Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 550 passed, 2 skipped.
+on Zig 0.17.1: 553 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
@@ -140,6 +140,21 @@ on Zig 0.17.1: 550 passed, 2 skipped.
   names. Ciphers, TLS version, mTLS and ALPN policy are copied to every SNI
   context.
 
+- **Hot TLS reload.** `SIGHUP` rebuilds the certificate context from the same
+  paths and swaps it for new connections. Existing TLS connections keep the
+  retired context alive until shutdown, so their handshakes are not pulled
+  from under them.
+
+- **Zero-downtime reload.** `--reload` starts the replacement child on the
+  same port (`SO_REUSEPORT`), waits for it to stay up, then SIGTERMs the old
+  generation. The new child is listening before the old one drains, so a
+  client polling through a code change sees no connection-refused gap. UDS
+  deployments keep stop-then-start (a socket path cannot be shared).
+
+- **Free-threaded benchmark tool.** `benchmarks/free_threaded.py` runs the
+  normal harness under a GIL and a `python3.15t` interpreter and prints both
+  tables, so the `cp315t` wheels can be compared instead of merely built.
+
 - **Free-threaded wheels.** `cp315t` joins the cibuildwheel build list and
   the Linux / macOS / arm64 test matrices, so free-threaded CPython gets a
   real wheel instead of falling back to the sdist.
@@ -155,15 +170,10 @@ on Zig 0.17.1: 550 passed, 2 skipped.
 
 ### Not built — and why
 
-- **Hot TLS certificate reload.** SNI/multi-cert is implemented, but
-  reloading a changed certificate without restarting still needs a safe
-  context swap on SIGHUP; the current context is built once at startup.
-- **Zero-downtime reload.** `--reload` still SIGTERMs and respawns the dev
-  child (brief gap). A new-generation worker with `SO_REUSEPORT` and a drain
-  of the old one is a separate change.
-- **Free-threaded `cp315t` benchmarking.** Wheels and tests ship, but the
-  RSS/rps comparison against the GIL build is still pending; treat the
-  free-threaded wheel as compatibility, not as a performance recommendation.
+- **WebSocket over HTTP/2 (RFC 8441).** Extended CONNECT needs a per-stream
+  WebSocket state machine, DATA-frame framing and a separate response path;
+  it is the remaining protocol feature. HTTP/2 request multiplexing itself is
+  implemented.
 
 - **A bigger read buffer instead of streaming.** Raising the pool to 2 MiB
   would make one upload cost 2 MiB of resident memory per active connection

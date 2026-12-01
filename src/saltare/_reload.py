@@ -264,6 +264,40 @@ def _terminate(child: subprocess.Popen[bytes], grace_secs: float = 5.0) -> None:
             pass
 
 
+def _reload_child(
+    old: subprocess.Popen[bytes],
+    env: dict[str, str],
+    *,
+    zero_downtime: bool,
+) -> subprocess.Popen[bytes]:
+    """Start the replacement child, then retire the old one.
+
+    With SO_REUSEPORT the new generation binds the same port while the old
+    one is still serving; once it has stayed alive briefly we SIGTERM the old
+    and let its connections drain. On UDS / non-reuse platforms this falls
+    back to stop-then-start.
+    """
+    if not zero_downtime:
+        _terminate(old)
+        return _spawn(env)
+
+    new_child = _spawn(env)
+    # A syntax error / port conflict kills the child within a few hundred ms.
+    # Give it long enough to either bind or fail, then keep the old generation
+    # if the new one did not survive.
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if new_child.poll() is not None:
+            sys.stderr.write(
+                "saltare reload: new child exited before it was ready; "
+                "keeping the previous one\n"
+            )
+            return old
+        time.sleep(0.1)
+    _terminate(old)
+    return new_child
+
+
 def supervise(
     reload_dirs: tuple[str, ...] = (".",),
     includes: tuple[str, ...] = _DEFAULT_INCLUDES,
@@ -275,6 +309,12 @@ def supervise(
     normal use — the child is what serves traffic."""
     env = os.environ.copy()
     env[_RELOAD_ENV_FLAG] = "1"
+    # v1.15: zero-downtime reload on TCP. SO_REUSEPORT lets the replacement
+    # bind before the old generation drains. UDS cannot share a path, so it
+    # keeps the stop-then-start behaviour.
+    zero_downtime = "--uds" not in sys.argv
+    if zero_downtime:
+        env["SALTARE_REUSE_PORT"] = "1"
     watcher = _make_inotify(reload_dirs, includes, excludes)
     if watcher is not None:
         def wait_for_change() -> bool:
@@ -334,9 +374,8 @@ def supervise(
                 continue
             if changed:
                 sys.stderr.write("saltare reload: change detected; restarting\n")
-                _terminate(child)
                 _purge_pycache(reload_dirs)
-                child = _spawn(env)
+                child = _reload_child(child, env, zero_downtime=zero_downtime)
     except KeyboardInterrupt:
         sys.stderr.write("saltare reload: shutting down\n")
         _terminate(child)

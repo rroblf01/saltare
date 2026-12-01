@@ -157,7 +157,7 @@ Local time. Drops the v0.15 JSON shape — easier to grep / awk. The format is p
 
 ## Status
 
-> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 550 tests pass.**
+> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 553 tests pass.**
 
 > Earlier release history is in [CHANGELOG.md](CHANGELOG.md), which records each
 > version's decisions — including what was deliberately *not* built and the
@@ -310,6 +310,16 @@ docker run --rm --ulimit nofile=65535 saltare-bench \
 ```
 
 These exercise the v1.2.2 streaming backpressure (large-response) and the per-connection slope at scale (5000 idle conns) that the default workload doesn't touch.
+
+Free-threaded comparison (requires a `cp315t` wheel installed in both interpreters):
+
+```bash
+python benchmarks/free_threaded.py \
+    --gil-python .venv/bin/python \
+    --free-python .venv315t/bin/python
+```
+
+It runs the same harness under both builds and prints the two tables side by side; treat the free-threaded wheel as a compatibility target until its numbers are measured on your workload.
 
 **Read this honestly:**
 
@@ -677,7 +687,7 @@ saltare.run(
 
 ### Autoreload (`--reload`, v1.4)
 
-Dev-only file watcher: parent process supervises a saltare child, polls the configured directories for `*.py` mtime changes (default 0.5 s), and on change does `SIGTERM → drain → respawn`. Same shutdown path as production, so the new child starts on a clean socket.
+Dev-only file watcher: parent process supervises a saltare child, watches the configured directories (inotify on Linux, snapshot polling elsewhere) and on change starts a replacement child on the same port. With `SO_REUSEPORT` the new generation is listening before the old one is SIGTERMed, so a client polling through the change sees no connection-refused gap.
 
 ```bash
 saltare myapp:app --reload
@@ -689,10 +699,11 @@ saltare myapp:app --reload --reload-exclude '*/migrations/*' --reload-poll-secs 
 Behaviour:
 
 - `--workers > 1` is auto-coerced to 1 — the reloader and the pre-fork supervisor can't share a listen socket.
-- A syntax-error crash in the child does **not** restart-loop. The supervisor waits for the next file change before respawning.
+- A syntax-error crash in the child does **not** restart-loop. The supervisor keeps the previous generation and waits for the next file change.
 - Default excludes already cover `__pycache__`, `.git`, `.venv`, `node_modules`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.pyc`. Override with `--reload-exclude` (repeatable).
-- The watcher is poll-based (no `inotify` dep) so it works the same in containers, on overlayfs / NFS / 9p mounts, and across rename storms during `git checkout`.
+- The watcher uses inotify when available (Linux), including newly-created directories, and falls back to the original snapshot poll on macOS / overlayfs / NFS / 9p.
 - Each respawn first deletes `__pycache__` directories under the watched roots. saltare's `PYTHONOPTIMIZE=2` re-exec writes `.opt-2.pyc` keyed by *second-resolution* source mtime; without the purge an edit within 1 s of the previous import would leave the new child running stale bytecode.
+- UDS deployments keep stop-then-start: a socket path cannot be shared by two generations.
 
 Implementation: [src/saltare/_reload.py](src/saltare/_reload.py). Production deployments should run without `--reload` and let your supervisor (systemd, k8s) handle restart on crash.
 
@@ -709,6 +720,17 @@ saltare.run(
 ```
 
 `ssl_ca_file` loads the CA bundle clients must present a cert from; `ssl_verify_client=True` flips OpenSSL into `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT` — connections without a valid client cert are rejected at handshake. Useful for zero-trust deployments and service-to-service auth.
+
+Multiple hostnames and rotation:
+
+```bash
+saltare myapp:app \
+  --ssl-certfile /etc/certs/default.crt --ssl-keyfile /etc/certs/default.key \
+  --ssl-sni-cert api.example.com,/etc/certs/api.crt,/etc/certs/api.key \
+  --ssl-sni-cert admin.example.com,/etc/certs/admin.crt,/etc/certs/admin.key
+```
+
+Unknown SNI names fall back to the default certificate. `SIGHUP` rebuilds the context from the same paths; new connections pick up the rotated certificate and existing connections keep their old context until they close.
 
 ### `Forwarded:` header (RFC 7239) + `X-Forwarded-Host`
 

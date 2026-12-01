@@ -235,10 +235,11 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
     var h2_prior_knowledge_flag: c_int = 0;
     var inherited_fd: c_int = -1;
     var sni_z: [*c]const u8 = null;
+    var reuse_port_flag: c_int = 0;
 
     if (py.PyArg_ParseTuple(
         args,
-        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizziziiiz",
+        "Osizz|IIIIIIKIzziIIziIIziiIziiiiiiiIIizziiIIIizzzizziIi" ++ "zKKiizziziiizi",
         &app,
         &host_z,
         &port,
@@ -306,6 +307,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         &h2_prior_knowledge_flag,
         &inherited_fd,
         &sni_z,
+        &reuse_port_flag,
     ) == 0) {
         return null;
     }
@@ -351,6 +353,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         .sd_notify = sd_notify_flag != 0,
         .inactivity_timeouts = inactivity_timeouts_flag != 0,
         .h2_prior_knowledge = h2_prior_knowledge_flag != 0,
+        .reuse_port = reuse_port_flag != 0,
     };
     // v1.6 access-log path filter: split the comma-separated CSV the
     // Python wrapper passes us into a heap-allocated slice-of-slices.
@@ -439,8 +442,21 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
             py.PyErr_SetString(py.PyExc_RuntimeError, msg.ptr);
             return null;
         };
+        server.configureTlsReload(
+            ssl_cert_z,
+            ssl_key_z,
+            tls_session_cache,
+            ssl_ca_z,
+            ssl_verify_client_flag != 0,
+            ktls_flag != 0,
+            http2_flag != 0,
+            ssl_ciphers_z,
+            ssl_min_version_z,
+            ssl_cert_reqs,
+            ssl_key_password_z,
+            sni_z,
+        );
     }
-    defer if (tls_ctx) |ctx| tls.freeContext(ctx);
 
     if (workers > 1) {
         // Multi-worker (v1.0): master binds once, forks N children that
@@ -448,7 +464,7 @@ fn saltareServe(_: ?*py.PyObject, args: ?*py.PyObject) callconv(.c) ?*py.PyObjec
         // and waitpid(). Lifespan is per-worker — each child gets its
         // own asyncio loop, its own DB connections, etc. The master
         // never imports the user app's behaviour, only its references.
-        const listen_fd = server.bindAndListen(host, @intCast(port), uds_path) catch |err| {
+        const listen_fd = server.bindAndListen(host, @intCast(port), uds_path, limits.reuse_port) catch |err| {
             var msg_buf: [128]u8 = undefined;
             const msg = std.fmt.bufPrintSentinel(&msg_buf, "saltare bind failed: {s}", .{@errorName(err)}, 0) catch "saltare bind failed";
             py.PyErr_SetString(py.PyExc_RuntimeError, msg.ptr);
