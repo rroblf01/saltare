@@ -297,12 +297,15 @@ jobs:
           # run against* — and this suite has a track record of paths that
           # only break on one interpreter. Two more jobs is a cheap price
           # for not shipping untested wheels.
-          - { python-version: "3.15", py_short: "315" }
-          - { python-version: "3.15t", py_short: "315t" }
-          - { python-version: "3.11", py_short: "311" }
-          - { python-version: "3.12", py_short: "312" }
-          - { python-version: "3.13", py_short: "313" }
-          - { python-version: "3.14", py_short: "314" }
+          # Free-threaded wheels are tagged cp315-cp315t (interpreter tag
+          # cp315, ABI tag cp315t), not cp315t-cp315t. Keep the exact tag
+          # in the matrix so the glob does not also match the GIL wheel.
+          - { python-version: "3.15",  py_short: "315",  wheel_tag: "cp315-cp315" }
+          - { python-version: "3.15t", py_short: "315t", wheel_tag: "cp315-cp315t" }
+          - { python-version: "3.11",  py_short: "311",  wheel_tag: "cp311-cp311" }
+          - { python-version: "3.12",  py_short: "312",  wheel_tag: "cp312-cp312" }
+          - { python-version: "3.13",  py_short: "313",  wheel_tag: "cp313-cp313" }
+          - { python-version: "3.14",  py_short: "314",  wheel_tag: "cp314-cp314" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -339,7 +342,7 @@ jobs:
           # pyproject.toml's test-requires in the same commit.
           pip install pytest httpx fastapi websockets pytest-rerunfailures h2
           # Pick the wheel matching this runner's CPython tag.
-          pip install --no-deps wheelhouse/saltare-*-cp${{ matrix.py_short }}-cp${{ matrix.py_short }}*-manylinux_2_28_x86_64.whl
+          pip install --no-deps wheelhouse/saltare-*-${{ matrix.wheel_tag }}-manylinux_2_28_x86_64.whl
 
       - name: Run pytest
         run: pytest -q tests
@@ -359,12 +362,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python-version: "3.15", py_short: "315" }
-          - { python-version: "3.15t", py_short: "315t" }
-          - { python-version: "3.11", py_short: "311" }
-          - { python-version: "3.12", py_short: "312" }
-          - { python-version: "3.13", py_short: "313" }
-          - { python-version: "3.14", py_short: "314" }
+          # Free-threaded wheels are tagged cp315-cp315t (interpreter tag
+          # cp315, ABI tag cp315t), not cp315t-cp315t. Keep the exact tag
+          # in the matrix so the glob does not also match the GIL wheel.
+          - { python-version: "3.15",  py_short: "315",  wheel_tag: "cp315-cp315" }
+          - { python-version: "3.15t", py_short: "315t", wheel_tag: "cp315-cp315t" }
+          - { python-version: "3.11",  py_short: "311",  wheel_tag: "cp311-cp311" }
+          - { python-version: "3.12",  py_short: "312",  wheel_tag: "cp312-cp312" }
+          - { python-version: "3.13",  py_short: "313",  wheel_tag: "cp313-cp313" }
+          - { python-version: "3.14",  py_short: "314",  wheel_tag: "cp314-cp314" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -395,7 +401,7 @@ jobs:
           # test-requires — the four must move together.
           pip install pytest httpx fastapi websockets pytest-rerunfailures h2
           # Pick the wheel matching this runner's CPython tag.
-          pip install --no-deps wheelhouse/saltare-*-cp${{ matrix.py_short }}-cp${{ matrix.py_short }}*-macosx_*_arm64.whl
+          pip install --no-deps wheelhouse/saltare-*-${{ matrix.wheel_tag }}-macosx_*_arm64.whl
 
       - name: Run pytest
         run: pytest -q tests
@@ -419,12 +425,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { python-version: "3.15", py_short: "315" }
-          - { python-version: "3.15t", py_short: "315t" }
-          - { python-version: "3.11", py_short: "311" }
-          - { python-version: "3.12", py_short: "312" }
-          - { python-version: "3.13", py_short: "313" }
-          - { python-version: "3.14", py_short: "314" }
+          # Free-threaded wheels are tagged cp315-cp315t (interpreter tag
+          # cp315, ABI tag cp315t), not cp315t-cp315t. Keep the exact tag
+          # in the matrix so the glob does not also match the GIL wheel.
+          - { python-version: "3.15",  py_short: "315",  wheel_tag: "cp315-cp315" }
+          - { python-version: "3.15t", py_short: "315t", wheel_tag: "cp315-cp315t" }
+          - { python-version: "3.11",  py_short: "311",  wheel_tag: "cp311-cp311" }
+          - { python-version: "3.12",  py_short: "312",  wheel_tag: "cp312-cp312" }
+          - { python-version: "3.13",  py_short: "313",  wheel_tag: "cp313-cp313" }
+          - { python-version: "3.14",  py_short: "314",  wheel_tag: "cp314-cp314" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -451,7 +460,7 @@ jobs:
           # Same list as the x86_64 test job and pyproject.toml's
           # test-requires — the three must move together.
           pip install pytest httpx fastapi websockets pytest-rerunfailures h2
-          pip install --no-deps wheelhouse/saltare-*-cp${{ matrix.py_short }}-cp${{ matrix.py_short }}*-manylinux_2_28_aarch64.whl
+          pip install --no-deps wheelhouse/saltare-*-${{ matrix.wheel_tag }}-manylinux_2_28_aarch64.whl
 
       - name: Run pytest
         run: pytest -q tests
