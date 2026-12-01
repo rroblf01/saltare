@@ -157,7 +157,7 @@ Local time. Drops the v0.15 JSON shape — easier to grep / awk. The format is p
 
 ## Status
 
-> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 553 tests pass.**
+> **Status: 1.14.0 — Python 3.11–3.15, Zig 0.17.1 backbone. 554 tests pass.**
 
 > Earlier release history is in [CHANGELOG.md](CHANGELOG.md), which records each
 > version's decisions — including what was deliberately *not* built and the
@@ -745,6 +745,10 @@ Plus `Forwarded: ...;host=` or `X-Forwarded-Host` populates `scope["server"]` so
 ### WebSocket fragmentation (continuation frames)
 
 RFC 6455 §5.4 fragmented messages (FIN=0 first frame + 0..N continuation frames + FIN=1 final continuation) are reassembled per-connection up to a 1 MiB cap. Apps see one `websocket.receive` event with the full payload — no special handling required.
+
+### WebSocket over HTTP/2 (RFC 8441)
+
+With `--http2` / `--h2-prior-knowledge`, saltare advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`. An extended `CONNECT` stream with `:protocol websocket` is dispatched through the same ASGI WebSocket pipeline; server frames are carried in DATA frames and respect the stream/connection flow-control windows. Ping and close control frames are handled. Fragmented WebSocket messages over HTTP/2 (continuation frames) are not reassembled yet.
 
 ### Operational diagnostics
 

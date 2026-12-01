@@ -246,3 +246,81 @@ def test_h2_two_streams_with_request_bodies() -> None:
             sock.sendall(conn.data_to_send())
 
     assert bodies == {1: b"5", 3: b"7"}
+
+
+async def _ws_echo_app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await _lifespan(receive, send)
+        return
+    assert scope["type"] == "websocket"
+    assert scope["http_version"] == "2"
+    await receive()
+    await send({"type": "websocket.accept"})
+    while True:
+        msg = await receive()
+        if msg["type"] == "websocket.disconnect":
+            return
+        payload = msg.get("bytes") or msg.get("text", "")
+        if isinstance(payload, str):
+            payload = payload.encode()
+        await send({"type": "websocket.send", "bytes": b"echo:" + payload})
+
+
+def test_websocket_over_http2() -> None:
+    """RFC 8441: extended CONNECT carries WebSocket frames inside DATA."""
+    h2_conn_mod = pytest.importorskip("h2.connection")
+    import h2.config
+    import h2.events
+
+    port = _free_port()
+    _serve(port, _ws_echo_app, h2_prior_knowledge=True)
+
+    conn = h2_conn_mod.H2Connection(
+        config=h2.config.H2Configuration(client_side=True)
+    )
+    conn.local_settings.enable_connect_protocol = 1
+    conn.initiate_connection()
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(conn.data_to_send())
+        conn.send_headers(1, [
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "http"),
+            (":path", "/ws"),
+            (":authority", "localhost"),
+            ("sec-websocket-version", "13"),
+        ], end_stream=False)
+        sock.sendall(conn.data_to_send())
+
+        status: int | None = None
+        sock.settimeout(5.0)
+        while status is None:
+            data = sock.recv(65535)
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    for k, v in ev.headers:
+                        if k in (b":status", ":status"):
+                            status = int(v)
+            sock.sendall(conn.data_to_send())
+        assert status == 200
+
+        payload = b"hello"
+        key = b"\x01\x02\x03\x04"
+        masked = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+        frame = bytes([0x81, 0x80 | len(payload)]) + key + masked
+        conn.send_data(1, frame)
+        sock.sendall(conn.data_to_send())
+
+        got = b""
+        while b"echo:hello" not in got:
+            data = sock.recv(65535)
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.DataReceived):
+                    got += ev.data
+                    conn.acknowledge_received_data(
+                        ev.flow_controlled_length, ev.stream_id
+                    )
+            sock.sendall(conn.data_to_send())
+    assert got[0] & 0x0F == 0x2  # FIN + binary
+    assert got[2:] == b"echo:hello"

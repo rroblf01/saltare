@@ -43,6 +43,13 @@ pub const HTTP2_SETTINGS_ACK = [_]u8{ 0x0, 0x0, 0x0, HTTP2_FRAME_TYPE_SETTINGS, 
 // be wrong. (Distinct from the ACK above, which acknowledges the *peer's*
 // SETTINGS and is sent only after one arrives.)
 pub const HTTP2_SETTINGS_EMPTY = [_]u8{ 0x0, 0x0, 0x0, HTTP2_FRAME_TYPE_SETTINGS, 0x0, 0x0, 0x0, 0x0, 0x0 };
+/// v1.15: SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441 §3). Advertising it
+/// lets clients open `:method CONNECT` + `:protocol websocket` streams.
+pub const HTTP2_SETTINGS_CONNECT = [_]u8{
+    0x0, 0x0, 0x6, HTTP2_FRAME_TYPE_SETTINGS, 0x0, 0x0, 0x0, 0x0, 0x0,
+    0x0, 0x8, 0x0, 0x0, 0x0, 0x1,
+};
+pub const HTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 0x8;
 
 pub const H2Error = error{
     CompressionError,

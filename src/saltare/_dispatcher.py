@@ -1334,6 +1334,7 @@ def ws_open(
     scheme: str,
     client_host: bytes = b"",
     client_port: int = 0,
+    http_version: str = "1.1",
 ) -> tuple[int, bool, bytes, bool, str, str, bool]:
     """Start a WebSocket coroutine, push the websocket.connect event, and
     pump the loop. Returns 7-tuple:
@@ -1415,7 +1416,7 @@ def ws_open(
     scope: dict[str, Any] = {
         "type": "websocket",
         "asgi": _ASGI_WS_SUB,
-        "http_version": "1.1",
+        "http_version": http_version,
         "scheme": effective_scheme,
         "path": path,
         "raw_path": raw_path,

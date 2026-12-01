@@ -7,7 +7,7 @@ default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
 Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 553 passed, 2 skipped.
+on Zig 0.17.1: 554 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
@@ -151,6 +151,14 @@ on Zig 0.17.1: 553 passed, 2 skipped.
   client polling through a code change sees no connection-refused gap. UDS
   deployments keep stop-then-start (a socket path cannot be shared).
 
+- **WebSocket over HTTP/2 (RFC 8441).** The server advertises
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL`; an extended `CONNECT` with
+  `:protocol websocket` is dispatched through the same ASGI WebSocket
+  pipeline. Server frames ride DATA frames, per-stream send windows honour
+  `WINDOW_UPDATE`, and ping/close control frames are handled. Fragmented
+  WebSocket messages over HTTP/2 (continuation frames) are not reassembled
+  yet.
+
 - **Free-threaded benchmark tool.** `benchmarks/free_threaded.py` runs the
   normal harness under a GIL and a `python3.15t` interpreter and prints both
   tables, so the `cp315t` wheels can be compared instead of merely built.
@@ -169,11 +177,6 @@ on Zig 0.17.1: 553 passed, 2 skipped.
   malformed chunk sizes stay 400. Covered by `tests/test_v114_smuggling.py`.
 
 ### Not built — and why
-
-- **WebSocket over HTTP/2 (RFC 8441).** Extended CONNECT needs a per-stream
-  WebSocket state machine, DATA-frame framing and a separate response path;
-  it is the remaining protocol feature. HTTP/2 request multiplexing itself is
-  implemented.
 
 - **A bigger read buffer instead of streaming.** Raising the pool to 2 MiB
   would make one upload cost 2 MiB of resident memory per active connection

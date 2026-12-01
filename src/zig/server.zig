@@ -22,6 +22,7 @@ const tls = @import("tls.zig");
 const ws = @import("ws.zig");
 const timer = @import("timer.zig");
 const h2 = @import("h2.zig");
+const h2_encoder = @import("h2_encoder.zig");
 const h2_response = @import("h2_response.zig");
 // v1.12 (macOS): Darwin-only process stats, reached exclusively from inside
 // `comptime builtin.os.tag == .macos` branches. The import itself is free on
@@ -1059,6 +1060,9 @@ const Runtime = struct {
     /// walks it each pump tick to flush server-pushed frames queued into
     /// `_WsState.outgoing` without inbound socket activity.
     ws_head: ?*Connection = null,
+    /// v1.15: connections with at least one RFC 8441 WebSocket stream.
+    /// Drained on the same periodic pump as HTTP/1.1 WS connections.
+    h2_ws_head: ?*Connection = null,
     /// Consecutive idle ticks, for the idle GC/trim heuristic.
     idle_ticks: u32 = 0,
     /// monotonic-ns timestamp of the last WebSocket pump.
@@ -2091,6 +2095,33 @@ fn unlinkStalled(conn: *Connection) void {
     conn.stalled_prev = null;
 }
 
+fn linkH2Ws(conn: *Connection) void {
+    if (conn.h2_ws_counted) return;
+    conn.h2_ws_counted = true;
+    conn.h2_ws_next = conn.runtime.h2_ws_head;
+    conn.runtime.h2_ws_head = conn;
+    _ = g_ws_conns.fetchAdd(1, .seq_cst);
+}
+
+fn unlinkH2Ws(conn: *Connection) void {
+    if (!conn.h2_ws_counted) return;
+    conn.h2_ws_counted = false;
+    if (conn.runtime.h2_ws_head == conn) {
+        conn.runtime.h2_ws_head = conn.h2_ws_next;
+    } else {
+        var prev = conn.runtime.h2_ws_head;
+        while (prev) |p| {
+            if (p.h2_ws_next == conn) {
+                p.h2_ws_next = conn.h2_ws_next;
+                break;
+            }
+            prev = p.h2_ws_next;
+        }
+    }
+    conn.h2_ws_next = null;
+    _ = g_ws_conns.fetchSub(1, .seq_cst);
+}
+
 // Sentinel pointer used as `event.data.ptr` for the listening socket so the
 // event loop can tell it apart from connection events without a hashmap.
 var listener_marker: u8 = 0;
@@ -2364,6 +2395,18 @@ const H2Stream = struct {
     request_in_flight: bool = true,
 };
 
+/// v1.15: RFC 8441 WebSocket-over-HTTP/2. DATA frame payloads carry
+/// RFC 6455 frames; the per-stream buffer reassembles frames that straddle
+/// DATA boundaries.
+const H2Ws = struct {
+    id: u31,
+    handle: c_long,
+    buf: std.ArrayList(u8),
+    pending: std.ArrayList(u8) = .empty,
+    send_window: i64 = 65535,
+    closed: bool = false,
+};
+
 const Connection = struct {
     fd: c_int,
     state: ConnState,
@@ -2518,6 +2561,11 @@ const Connection = struct {
     /// v1.15: concurrent HTTP/2 streams keyed by stream id. Null until the
     /// first HEADERS frame (so HTTP/1.1 connections pay one pointer).
     h2_streams: ?*std.AutoHashMap(u31, *H2Stream),
+    /// v1.15: RFC 8441 WebSocket-over-HTTP/2 streams.
+    h2_ws_streams: ?*std.AutoHashMap(u31, *H2Ws),
+    /// v1.15: intrusive node for Runtime.h2_ws_head.
+    h2_ws_next: ?*Connection,
+    h2_ws_counted: bool,
 
     fn create(
         allocator: std.mem.Allocator,
@@ -2569,6 +2617,9 @@ const Connection = struct {
             .h2_upgrade_pending = false,
             .h2_resp = null,
             .h2_streams = null,
+            .h2_ws_streams = null,
+            .h2_ws_next = null,
+            .h2_ws_counted = false,
         };
         return conn;
     }
@@ -2666,6 +2717,21 @@ const Connection = struct {
             map.deinit();
             self.allocator.destroy(map);
             self.h2_streams = null;
+        }
+        if (self.h2_ws_streams) |map| {
+            var it = map.valueIterator();
+            while (it.next()) |ws_ptr| {
+                const ws_stream = ws_ptr.*;
+                const final = bridge.wsDisconnect(ws_stream.handle, 1001, self.allocator);
+                if (final.len > 0) self.allocator.free(final);
+                ws_stream.buf.deinit(self.allocator);
+                ws_stream.pending.deinit(self.allocator);
+                self.allocator.destroy(ws_stream);
+            }
+            map.deinit();
+            self.allocator.destroy(map);
+            self.h2_ws_streams = null;
+            unlinkH2Ws(self);
         }
         if (self.ssl) |s| tls.freeSsl(s);
         if (self.read_buf) |b| self.pool.release(b, monoNs());
@@ -3138,7 +3204,7 @@ fn serveLoop(listen_fd: c_int) !void {
         const ws_pump_ms: u32 = @max(g_obs.ws_pump_interval_ms, WS_PUMP_MIN_INTERVAL_MS);
         const wait_timeout: c_int = if (rt.stalled_head != null)
             0
-        else if (g_ws_conns.load(.seq_cst) > 0)
+        else if (g_ws_conns.load(.seq_cst) > 0 or rt.h2_ws_head != null)
             @intCast(ws_pump_ms)
         else
             100;
@@ -3211,20 +3277,14 @@ fn serveLoop(listen_fd: c_int) !void {
         // stays idle). Daphne avoids this by keeping `run_forever()`
         // in a dedicated thread; saltare ticks here. Skipped when no
         // WS conn is live (zero overhead on plain HTTP deployments).
-        if (g_ws_conns.load(.seq_cst) > 0) {
+        if (g_ws_conns.load(.seq_cst) > 0 or rt.h2_ws_head != null) {
             const now_ns = monoNs();
             const interval_ns: i64 = @as(i64, ws_pump_ms) * std.time.ns_per_ms;
             if (now_ns - rt.last_ws_pump_ns >= interval_ns) {
                 bridge.httpGlobalPump();
                 rt.last_ws_pump_ns = now_ns;
-                // Drain any frames the pumped consumers queued. The
-                // stalled-list walk above already harvested HTTP-side
-                // outgoing bytes; WS conns drain via the regular write
-                // path triggered on the next EPOLLOUT, so we rely on
-                // `handleWsTick` doing the bytes-flush on inbound
-                // activity. For pure server-push scenarios, we kick
-                // the write side here too — see `drainWsOutbound`.
                 drainWsOutbound(&loop);
+                drainH2WsOutbound(&loop);
             }
         }
     }
@@ -3933,15 +3993,330 @@ fn h2TranscodeStream(
     return true;
 }
 
+fn h2WsMap(conn: *Connection) !*std.AutoHashMap(u31, *H2Ws) {
+    if (conn.h2_ws_streams) |m| return m;
+    const m = try conn.allocator.create(std.AutoHashMap(u31, *H2Ws));
+    m.* = std.AutoHashMap(u31, *H2Ws).init(conn.allocator);
+    conn.h2_ws_streams = m;
+    return m;
+}
+
+fn h2AnyWs(conn: *Connection) bool {
+    const map = conn.h2_ws_streams orelse return false;
+    return map.count() > 0;
+}
+
+fn h2RemoveWs(conn: *Connection, id: u31) void {
+    const map = conn.h2_ws_streams orelse return;
+    const entry = map.fetchRemove(id) orelse return;
+    const ws_stream = entry.value;
+    const final = bridge.wsDisconnect(ws_stream.handle, 1000, conn.allocator);
+    if (final.len > 0) conn.allocator.free(final);
+    ws_stream.buf.deinit(conn.allocator);
+    ws_stream.pending.deinit(conn.allocator);
+    conn.allocator.destroy(ws_stream);
+    if (map.count() == 0) unlinkH2Ws(conn);
+}
+
+fn h2FlushWs(conn: *Connection, ws_stream: *H2Ws) bool {
+    const h2c = conn.h2_conn orelse return false;
+    while (ws_stream.pending.items.len > 0) {
+        const max_frame = h2c.settings.max_frame_size;
+        const window = @min(ws_stream.send_window, h2c.send_conn_window);
+        if (window <= 0) break;
+        const take: usize = @intCast(@min(
+            @min(ws_stream.pending.items.len, max_frame),
+            @as(usize, @intCast(window)),
+        ));
+        const frame = h2.Frame.build(
+            conn.allocator,
+            h2.HTTP2_FRAME_TYPE_DATA,
+            0,
+            ws_stream.id,
+            ws_stream.pending.items[0..take],
+        ) catch return false;
+        defer conn.allocator.free(frame);
+        if (!appendWriteBuf(conn, frame)) return false;
+        ws_stream.send_window -= @intCast(take);
+        h2c.send_conn_window -= @intCast(take);
+        const rest = ws_stream.pending.items.len - take;
+        std.mem.copyForwards(u8, ws_stream.pending.items[0..rest], ws_stream.pending.items[take..]);
+        ws_stream.pending.shrinkRetainingCapacity(rest);
+    }
+    return true;
+}
+
+fn h2QueueWs(conn: *Connection, ws_stream: *H2Ws, payload: []const u8) bool {
+    ws_stream.pending.appendSlice(conn.allocator, payload) catch return false;
+    return h2FlushWs(conn, ws_stream);
+}
+
+fn h2FlushAllWs(conn: *Connection) bool {
+    const map = conn.h2_ws_streams orelse return true;
+    var it = map.valueIterator();
+    while (it.next()) |ws_ptr| {
+        if (!h2FlushWs(conn, ws_ptr.*)) return false;
+    }
+    return true;
+}
+
+
+fn h2SendWsAccept(conn: *Connection, id: u31, status: []const u8, subprotocol: []const u8, extensions: []const u8) bool {
+    var headers: [3]h2_encoder.Header = undefined;
+    var n: usize = 0;
+    headers[n] = .{ .name = ":status", .value = status };
+    n += 1;
+    if (subprotocol.len > 0) {
+        headers[n] = .{ .name = "sec-websocket-protocol", .value = subprotocol };
+        n += 1;
+    }
+    if (extensions.len > 0) {
+        headers[n] = .{ .name = "sec-websocket-extensions", .value = extensions };
+        n += 1;
+    }
+    const block = h2_encoder.Encoder.encode(headers[0..n], conn.allocator) catch return false;
+    defer conn.allocator.free(block);
+    const frame = h2.Frame.build(
+        conn.allocator,
+        h2.HTTP2_FRAME_TYPE_HEADERS,
+        h2.HTTP2_FLAG_END_HEADERS,
+        id,
+        block,
+    ) catch return false;
+    defer conn.allocator.free(frame);
+    return appendWriteBuf(conn, frame);
+}
+
+/// Build an HTTP/1.1 request line + headers from the h2 pseudo-headers so
+/// the existing `http.parse` + `bridge.wsOpen` pipeline can be reused.
+fn h2SyntheticWsRequest(conn: *Connection, headers: []const h2.Header) ?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(conn.allocator);
+    var path: []const u8 = "/";
+    var authority: []const u8 = "";
+    for (headers) |hdr| {
+        if (std.mem.eql(u8, hdr.name, ":path")) path = hdr.value;
+        if (std.mem.eql(u8, hdr.name, ":authority")) authority = hdr.value;
+    }
+    out.appendSlice(conn.allocator, "GET ") catch return null;
+    out.appendSlice(conn.allocator, path) catch return null;
+    out.appendSlice(conn.allocator, " HTTP/1.1\r\n") catch return null;
+    if (authority.len > 0) {
+        out.appendSlice(conn.allocator, "host: ") catch return null;
+        out.appendSlice(conn.allocator, authority) catch return null;
+        out.appendSlice(conn.allocator, "\r\n") catch return null;
+    }
+    for (headers) |hdr| {
+        if (hdr.name.len == 0 or hdr.name[0] == ':') continue;
+        if (std.mem.eql(u8, hdr.name, "host")) continue;
+        out.appendSlice(conn.allocator, hdr.name) catch return null;
+        out.appendSlice(conn.allocator, ": ") catch return null;
+        out.appendSlice(conn.allocator, hdr.value) catch return null;
+        out.appendSlice(conn.allocator, "\r\n") catch return null;
+    }
+    out.appendSlice(conn.allocator, "\r\n") catch return null;
+    return out.toOwnedSlice(conn.allocator) catch null;
+}
+
+fn h2StartWebSocket(loop: *eventloop.Loop, conn: *Connection, result: h2.FrameResult) void {
+    const headers = result.headers orelse return;
+    const req_buf = h2SyntheticWsRequest(conn, headers.items) orelse {
+        _ = h2SendWsAccept(conn, result.stream_id, "400", "", "");
+        return;
+    };
+    defer conn.allocator.free(req_buf);
+    var http_headers: [http.max_headers]http.Header = undefined;
+    const req = http.parse(req_buf, &http_headers) catch {
+        var rst: ?[]u8 = null;
+        if (conn.h2_conn) |h2c| {
+            rst = h2c.buildRstStream(result.stream_id, h2.HTTP2_ERROR_PROTOCOL_ERROR) catch null;
+        }
+        if (rst) |frame| {
+            _ = appendWriteBuf(conn, frame);
+            conn.allocator.free(frame);
+        }
+        return;
+    };
+    var client_buf: [64]u8 = undefined;
+    const client_host = peerIpString(conn, &client_buf);
+    const opened = bridge.wsOpen(req, client_host, conn.peer_port, "2", conn.allocator) orelse {
+        return;
+    };
+    const alloc = conn.allocator;
+    defer if (opened.subprotocol.len > 0) alloc.free(opened.subprotocol);
+    defer if (opened.extensions.len > 0) alloc.free(opened.extensions);
+    defer if (opened.close_reason.len > 0) alloc.free(opened.close_reason);
+
+    if (!opened.accepted) {
+        if (opened.frames.len > 0) alloc.free(opened.frames);
+        _ = h2SendWsAccept(conn, result.stream_id, "403", "", "");
+        return;
+    }
+    const map = h2WsMap(conn) catch {
+        if (opened.frames.len > 0) alloc.free(opened.frames);
+        return;
+    };
+    const ws_stream = alloc.create(H2Ws) catch {
+        if (opened.frames.len > 0) alloc.free(opened.frames);
+        return;
+    };
+    ws_stream.* = .{
+        .id = result.stream_id,
+        .handle = opened.handle,
+        .buf = .empty,
+        .send_window = if (conn.h2_conn) |hc| @intCast(hc.peer_initial_window) else 65535,
+    };
+    map.put(result.stream_id, ws_stream) catch {
+        alloc.destroy(ws_stream);
+        if (opened.frames.len > 0) alloc.free(opened.frames);
+        return;
+    };
+    if (!h2SendWsAccept(conn, result.stream_id, "200", opened.subprotocol, opened.extensions)) {
+        h2RemoveWs(conn, result.stream_id);
+        return;
+    }
+    if (opened.frames.len > 0) {
+        _ = h2QueueWs(conn, ws_stream, opened.frames);
+        alloc.free(opened.frames);
+    }
+    // Keep the connection on the periodic WS pump so server-push frames are
+    // flushed even when the client sends nothing.
+    linkH2Ws(conn);
+    if (conn.write_pos < conn.write_buf.len) {
+        loop.modify(conn.fd, @ptrCast(conn), false, true) catch {};
+    }
+}
+
+fn h2WsPushData(conn: *Connection, result: h2.FrameResult) void {
+    const data_chunk = result.data orelse return;
+    const map = conn.h2_ws_streams orelse return;
+    const ws_stream = map.get(result.stream_id) orelse return;
+    ws_stream.buf.appendSlice(conn.allocator, data_chunk) catch {
+        h2RemoveWs(conn, result.stream_id);
+        return;
+    };
+    while (true) {
+        const parsed = ws.parseHeader(ws_stream.buf.items);
+        switch (parsed) {
+            .needs_more => break,
+            .invalid => {
+                h2RemoveWs(conn, result.stream_id);
+                return;
+            },
+            .ok => |hdr| {
+                const total = hdr.header_len + hdr.payload_len;
+                if (ws_stream.buf.items.len < total) break;
+                const ws_cap: usize = if (g_limits.ws_max_size > 0)
+                    g_limits.ws_max_size
+                else
+                    16 * 1024 * 1024;
+                if (hdr.payload_len > ws_cap) {
+                    h2RemoveWs(conn, result.stream_id);
+                    return;
+                }
+                if (!hdr.masked) {
+                    return;
+                }
+                const payload = ws_stream.buf.items[hdr.header_len..total];
+                ws.unmask(payload, hdr.mask_key);
+                switch (hdr.opcode) {
+                    .text, .binary => {
+                        const tick = bridge.wsEvent(
+                            ws_stream.handle,
+                            @intFromEnum(hdr.opcode),
+                            payload,
+                            hdr.rsv1,
+                            conn.allocator,
+                        ) orelse {
+                                    return;
+                        };
+                        if (tick.frames.len > 0) {
+                            _ = h2QueueWs(conn, ws_stream, tick.frames);
+                            conn.allocator.free(tick.frames);
+                        }
+                        if (tick.done) {
+                                    return;
+                        }
+                    },
+                    .ping => {
+                        const pong = ws.frameSize(payload.len);
+                        const buf = conn.allocator.alloc(u8, pong) catch {
+                                    return;
+                        };
+                        const frame = ws.writeFrame(buf, .pong, payload) catch {
+                            conn.allocator.free(buf);
+                                    return;
+                        };
+                        _ = h2QueueWs(conn, ws_stream, frame);
+                        conn.allocator.free(buf);
+                    },
+                    .close => {
+                        const close = ws.frameSize(payload.len);
+                        const buf = conn.allocator.alloc(u8, close) catch {
+                                    return;
+                        };
+                        const frame = ws.writeFrame(buf, .close, payload) catch {
+                            conn.allocator.free(buf);
+                                    return;
+                        };
+                        _ = h2QueueWs(conn, ws_stream, frame);
+                        conn.allocator.free(buf);
+                            return;
+                    },
+                    else => {},
+                }
+                const rest = ws_stream.buf.items.len - total;
+                std.mem.copyForwards(u8, ws_stream.buf.items[0..rest], ws_stream.buf.items[total..]);
+                ws_stream.buf.shrinkRetainingCapacity(rest);
+            },
+        }
+    }
+}
+
+fn h2DrainWs(conn: *Connection) bool {
+    const map = conn.h2_ws_streams orelse return false;
+    var wrote = false;
+    var to_remove: std.ArrayList(u31) = .empty;
+    defer to_remove.deinit(conn.allocator);
+    var it = map.valueIterator();
+    while (it.next()) |ws_ptr| {
+        const ws_stream = ws_ptr.*;
+        const tick = bridge.wsDrain(ws_stream.handle, conn.allocator) orelse {
+            to_remove.append(conn.allocator, ws_stream.id) catch {};
+            continue;
+        };
+        if (tick.frames.len > 0) {
+            if (h2QueueWs(conn, ws_stream, tick.frames)) wrote = true;
+            conn.allocator.free(tick.frames);
+        }
+        if (tick.done) {
+            to_remove.append(conn.allocator, ws_stream.id) catch {};
+        }
+    }
+    for (to_remove.items) |id| h2RemoveWs(conn, id);
+    return wrote;
+}
+
 fn h2StartStream(loop: *eventloop.Loop, conn: *Connection, result: h2.FrameResult) void {
     const headers = result.headers orelse return;
     var scheme: []const u8 = "https";
     var method: []const u8 = "";
     var path: []const u8 = "/";
+    var is_connect = false;
+    var is_ws_protocol = false;
     for (headers.items) |hdr| {
-        if (std.mem.eql(u8, hdr.name, ":method")) method = hdr.value;
+        if (std.mem.eql(u8, hdr.name, ":method")) {
+            method = hdr.value;
+            if (std.ascii.eqlIgnoreCase(hdr.value, "CONNECT")) is_connect = true;
+        }
         if (std.mem.eql(u8, hdr.name, ":path")) path = hdr.value;
         if (std.mem.eql(u8, hdr.name, ":scheme")) scheme = hdr.value;
+        if (std.mem.eql(u8, hdr.name, ":protocol") and
+            std.ascii.eqlIgnoreCase(hdr.value, "websocket")) is_ws_protocol = true;
+    }
+    if (is_connect and is_ws_protocol) {
+        h2StartWebSocket(loop, conn, result);
+        return;
     }
 
     const start = bridge.http2DispatchStart(
@@ -4029,6 +4404,12 @@ fn h2StartStream(loop: *eventloop.Loop, conn: *Connection, result: h2.FrameResul
 
 fn h2PushData(conn: *Connection, result: h2.FrameResult) void {
     const data_chunk = result.data orelse return;
+    if (conn.h2_ws_streams) |ws_map| {
+        if (ws_map.contains(result.stream_id)) {
+            h2WsPushData(conn, result);
+            return;
+        }
+    }
     const map = conn.h2_streams orelse return;
     const st = map.get(result.stream_id) orelse return;
     if (st.handle == 0) return;
@@ -4255,7 +4636,7 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
         // SETTINGS goes out below when that frame arrives.) Sending an ACK here
         // — before any peer SETTINGS exists — is a protocol error that strict
         // clients (nghttp2 / the `h2` library) reject.
-        _ = connWrite(conn, &h2.HTTP2_SETTINGS_EMPTY);
+        _ = connWrite(conn, &h2.HTTP2_SETTINGS_CONNECT);
         // Consume the preface bytes from the buffer. The client's initial
         // SETTINGS frame usually arrives in the same segment right after the
         // magic; leaving the magic in the buffer made the frame loop parse it
@@ -4354,14 +4735,24 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
                         st.tc.addStreamWindow(result.wu_increment);
                     }
                 }
+                if (conn.h2_ws_streams) |ws_map| {
+                    if (ws_map.get(result.wu_stream)) |ws_stream| {
+                        ws_stream.send_window += @intCast(result.wu_increment);
+                        _ = h2FlushWs(conn, ws_stream);
+                    }
+                }
+            } else {
+                _ = h2FlushAllWs(conn);
             }
             _ = h2DrainStreams(conn);
         }
         if (result.stream_closed > 0) {
             h2RemoveStream(conn, result.stream_closed, true);
+            h2RemoveWs(conn, result.stream_closed);
         }
         if (result.rst_stream != 0) {
             h2RemoveStream(conn, result.rst_stream, true);
+            h2RemoveWs(conn, result.rst_stream);
         }
         if (result.goaway) {
             loop.remove(conn.fd);
@@ -4382,7 +4773,7 @@ fn doReadHttp2(loop: *eventloop.Loop, conn: *Connection) void {
     // v1.15: new HEADERS / DATA / WINDOW_UPDATE may have started or advanced
     // streams. Flush their frames and let doWrite park on read when the
     // remaining work is waiting on the asyncio pump or flow control.
-    if (h2AnyActive(conn) or conn.write_pos < conn.write_buf.len) {
+    if (h2AnyActive(conn) or h2AnyWs(conn) or conn.write_pos < conn.write_buf.len) {
         loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
             loop.remove(conn.fd);
             conn.destroy();
@@ -5231,7 +5622,7 @@ fn startWebSocket(loop: *eventloop.Loop, conn: *Connection) void {
 
     var client_buf: [64]u8 = undefined;
     const client_host = peerIpString(conn, &client_buf);
-    const opened = bridge.wsOpen(req, client_host, conn.peer_port, conn.allocator) orelse {
+    const opened = bridge.wsOpen(req, client_host, conn.peer_port, "1.1", conn.allocator) orelse {
         sendStatus(loop, conn, 500, "Internal Server Error");
         return;
     };
@@ -5482,6 +5873,7 @@ fn doWrite(loop: *eventloop.Loop, conn: *Connection) void {
         // transcoder until the peer's WINDOW_UPDATE.
         if (conn.state == .http2) {
             _ = h2DrainStreams(conn);
+            _ = h2DrainWs(conn);
             if (conn.write_pos < conn.write_buf.len) continue;
             if (h2AnyActive(conn)) {
                 linkStalled(conn);
@@ -5492,6 +5884,13 @@ fn doWrite(loop: *eventloop.Loop, conn: *Connection) void {
                 return;
             }
             if (h2AnyBlocked(conn)) {
+                loop.modify(conn.fd, @ptrCast(conn), true, false) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                };
+                return;
+            }
+            if (h2AnyWs(conn)) {
                 loop.modify(conn.fd, @ptrCast(conn), true, false) catch {
                     loop.remove(conn.fd);
                     conn.destroy();
@@ -5950,6 +6349,27 @@ fn handleWsFrame(loop: *eventloop.Loop, conn: *Connection, hdr: ws.Header, paylo
 /// entries we need so we don't acquire the GIL once per live WS
 /// conn each tick — critical for high-fanout deployments where
 /// 200 conns × 20 Hz pump would otherwise be 4 000 GIL hops/s.
+fn drainH2WsOutbound(loop: *eventloop.Loop) void {
+    const rt = loopRuntime(loop);
+    var node = rt.h2_ws_head;
+    while (node) |conn| {
+        const next = conn.h2_ws_next;
+        if (conn.state == .http2 and h2AnyWs(conn)) {
+            _ = h2DrainWs(conn);
+            if (conn.write_pos < conn.write_buf.len) {
+                loop.modify(conn.fd, @ptrCast(conn), false, true) catch {
+                    loop.remove(conn.fd);
+                    conn.destroy();
+                    node = next;
+                    continue;
+                };
+                doWrite(loop, conn);
+            }
+        }
+        node = next;
+    }
+}
+
 fn drainWsOutbound(loop: *eventloop.Loop) void {
     const rt = loopRuntime(loop);
     if (rt.ws_head == null) return;

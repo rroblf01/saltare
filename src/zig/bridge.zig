@@ -792,6 +792,7 @@ pub fn wsOpen(
     req: http.Request,
     client_host: []const u8,
     client_port: c_int,
+    http_version: []const u8,
     allocator: std.mem.Allocator,
 ) ?WsOpen {
     const gstate = py.PyGILState_Ensure();
@@ -825,7 +826,7 @@ pub fn wsOpen(
 
     const result = py.PyObject_CallFunction(
         g_ws_open.?,
-        "Os#y#y#y#OOiOy#i",
+        "Os#y#y#y#OOiOy#is",
         g_app.?,
         @as([*c]const u8, @ptrCast(req.method().ptr)),
         @as(py.Py_ssize_t, @intCast(req.method().len)),
@@ -842,6 +843,7 @@ pub fn wsOpen(
         @as([*c]const u8, @ptrCast(client_host.ptr)),
         @as(py.Py_ssize_t, @intCast(client_host.len)),
         client_port,
+        @as([*c]const u8, @ptrCast(http_version.ptr)),
     ) orelse {
         py.PyErr_Print();
         return null;
