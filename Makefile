@@ -7,7 +7,7 @@ else
     DEFAULT_MANYLINUX = manylinux_2_28_x86_64
 endif
 
-PYTHON_TAG    ?= cp314-cp314
+PYTHON_TAG    ?= cp315-cp315
 MANYLINUX_TAG ?= $(DEFAULT_MANYLINUX)
 ZIG_VERSION   ?= 0.17.1
 

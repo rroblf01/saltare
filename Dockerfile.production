@@ -1,7 +1,7 @@
 # v1.5: Alpine-based production image. Builder stage uses the
 # musllinux_1_2_x86_64 toolchain (Alpine + multiple Python versions
 # pre-installed) to produce a musllinux wheel; runtime stage is a
-# slim `python:3.14-alpine` with the wheel installed and mimalloc
+# slim `python:3.15-alpine` with the wheel installed and mimalloc
 # preloaded. Final image is ~5× smaller than the manylinux variant
 # this replaces.
 #
@@ -26,8 +26,8 @@
 # syntax=docker/dockerfile:1.7
 
 ARG MUSLLINUX_TAG=musllinux_1_2_x86_64
-ARG PYTHON_TAG=cp314-cp314
-ARG PYTHON_ALPINE_TAG=3.14-alpine
+ARG PYTHON_TAG=cp315-cp315
+ARG PYTHON_ALPINE_TAG=3.15-alpine
 ARG ZIG_VERSION=0.17.1
 
 # ---------------------------------------------------------------------------
@@ -61,7 +61,7 @@ RUN python -m build --wheel --outdir /tmp/dirty-wheels \
  && auditwheel repair /tmp/dirty-wheels/saltare-*.whl -w /dist
 
 # ---------------------------------------------------------------------------
-# Stage 4: Production runtime. python:3.14-alpine ships glibc-free
+# Stage 4: Production runtime. python:3.15-alpine ships glibc-free
 # Python 3.14 + apk + minimal /usr — typical image size ~50 MiB
 # before saltare. Add the runtime libs saltare's lazy dlopen path
 # expects so users can flip --response-brotli / --response-zstd

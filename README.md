@@ -1126,7 +1126,7 @@ saltare myapp:app \
     --response-gzip
 ```
 
-For an Alpine / distroless container, swap `Dockerfile.production` for one based on `python:3.14-alpine` — saltare ships musllinux wheels.
+For an Alpine / distroless container, swap `Dockerfile.production` for one based on `python:3.15-alpine` — saltare ships musllinux wheels.
 
 ### Day-2 operations
 
@@ -1156,7 +1156,7 @@ The master process binds + listens once and forks the workers; the kernel load-b
 
 The recommended production image is the v1.5 Alpine variant — see
 [`Dockerfile.production`](Dockerfile.production) (`make production-image`).
-It uses `python:3.14-alpine`, installs the saltare musllinux wheel,
+It uses `python:3.15-alpine`, installs the saltare musllinux wheel,
 preloads mimalloc, and runs under `tini` for clean signal forwarding.
 Image size lands around 60 MiB total.
 
