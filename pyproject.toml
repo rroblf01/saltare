@@ -107,7 +107,7 @@ test-command = "pytest -q {project}/tests"
 # all. TLS at *runtime* still needs libssl present on the host, but that
 # is the user's system, not our build.
 before-all = "bash {project}/scripts/install-zig.sh"
-environment = { PATH = "/usr/local/bin:$PATH", ZIG_VERSION = "0.17.0" }
+environment = { PATH = "/usr/local/bin:$PATH", ZIG_VERSION = "0.17.1" }
 archs = ["x86_64", "aarch64"]
 # Match the local Docker pipeline (scripts/build-wheel.sh + Dockerfile use
 # manylinux_2_28). Also avoids the OpenSSL 1.0.2 in older manylinux2014

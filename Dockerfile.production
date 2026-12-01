@@ -28,7 +28,7 @@
 ARG MUSLLINUX_TAG=musllinux_1_2_x86_64
 ARG PYTHON_TAG=cp314-cp314
 ARG PYTHON_ALPINE_TAG=3.14-alpine
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.1
 
 # ---------------------------------------------------------------------------
 # Stage 1: Zig toolchain on the musllinux builder.

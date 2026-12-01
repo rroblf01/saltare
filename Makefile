@@ -9,7 +9,7 @@ endif
 
 PYTHON_TAG    ?= cp314-cp314
 MANYLINUX_TAG ?= $(DEFAULT_MANYLINUX)
-ZIG_VERSION   ?= 0.16.0
+ZIG_VERSION   ?= 0.17.1
 
 # Derive the Docker --platform flag from the manylinux tag so cross-arch
 # builds (e.g. building x86_64 on Apple Silicon) work explicitly via emulation

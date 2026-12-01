@@ -20,7 +20,7 @@
 
 ARG MANYLINUX_TAG=manylinux_2_28_x86_64
 ARG PYTHON_TAG=cp314-cp314
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.1
 
 # ---------------------------------------------------------------------------
 # Stage 1: Zig toolchain. Cache invalidates only when Zig version or the

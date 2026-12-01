@@ -11,7 +11,7 @@ find_program(ZIG_EXECUTABLE zig)
 if(NOT ZIG_EXECUTABLE)
     message(FATAL_ERROR
         "zig was not found on PATH. "
-        "Install Zig 0.14+ locally, or build via the provided Docker pipeline. "
+        "Install Zig 0.17.1 locally, or build via the provided Docker pipeline. "
         "See README.md for instructions.")
 endif()
 
