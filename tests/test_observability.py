@@ -186,7 +186,8 @@ def test_proxy_headers_disabled_keeps_client_none() -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["scheme"] == "http"
-    assert body["client"] == ["127.0.0.1", 0]
+    assert body["client"][0] == "127.0.0.1"
+    assert isinstance(body["client"][1], int)
 
 
 def test_proxy_headers_enabled_lifts_client_and_scheme() -> None:

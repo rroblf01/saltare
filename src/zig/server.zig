@@ -2272,6 +2272,9 @@ const Connection = struct {
     /// 8-byte alignment (u128 forces 16-byte align, which breaks the
     /// `@fieldParentPtr("timer_node", ...)` upcast in `fireExpired`).
     peer_key: [16]u8,
+    /// TCP peer port at accept time, host byte order. Surfaced as the
+    /// second tuple element of `scope["client"]` (0 for UDS / PROXY v2).
+    peer_port: u16,
     /// True when peer_key is populated. False for UDS connections
     /// (where rate-limiting by peer IP makes no sense) and for the
     /// brief moment between Connection.create and the accept path
@@ -2424,6 +2427,7 @@ const Connection = struct {
             .fd = fd,
             .state = .reading,
             .peer_key = std.mem.zeroes([16]u8),
+            .peer_port = 0,
             .has_peer_key = false,
             .rl_entry_idx = 0xFFFF,
             .read_buf = null,
@@ -3186,6 +3190,14 @@ fn acceptAll(
         if (peerKey(&addr_storage)) |key| {
             conn.peer_key = key;
             conn.has_peer_key = true;
+            const sa: *const c.struct_sockaddr = @ptrCast(@alignCast(&addr_storage));
+            if (sa.sa_family == c.AF_INET) {
+                const sin: *const c.struct_sockaddr_in = @ptrCast(@alignCast(&addr_storage));
+                conn.peer_port = std.mem.bigToNative(u16, sin.sin_port);
+            } else if (sa.sa_family == c.AF_INET6) {
+                const sin6: *const c.struct_sockaddr_in6 = @ptrCast(@alignCast(&addr_storage));
+                conn.peer_port = std.mem.bigToNative(u16, sin6.sin6_port);
+            }
             // Per-IP connection cap. Decision is taken now, before
             // SSL handshake or any Python work — over-cap peers pay
             // the cheapest possible cost (a TCP RST). Skipped when
@@ -3497,11 +3509,13 @@ fn doProxyV1(loop: *eventloop.Loop, conn: *Connection) void {
                 @memcpy(key[12..16], data[16..20]); // src IPv4
                 conn.peer_key = key;
                 conn.has_peer_key = true;
+                conn.peer_port = (@as(u16, data[24]) << 8) | data[25];
             } else if (family == 2 and payload_len >= 36) {
                 var key: [16]u8 = undefined;
                 @memcpy(&key, data[16..32]); // src IPv6
                 conn.peer_key = key;
                 conn.has_peer_key = true;
+                conn.peer_port = (@as(u16, data[24]) << 8) | data[25];
             }
             // family 0 (UNSPEC) or 3 (AF_UNIX): keep TCP peer.
         }
@@ -3541,6 +3555,10 @@ fn doProxyV1(loop: *eventloop.Loop, conn: *Connection) void {
             if (parseFirstForwardedIp(src_str)) |key| {
                 conn.peer_key = key;
                 conn.has_peer_key = true;
+                _ = it.next(); // destination address
+                if (it.next()) |sport_str| {
+                    conn.peer_port = std.fmt.parseInt(u16, std.mem.trim(u8, sport_str, " \t"), 10) catch 0;
+                }
             }
         } else {
             loop.remove(conn.fd);
@@ -4880,7 +4898,7 @@ fn dispatchWithBody(loop: *eventloop.Loop, conn: *Connection, more_body: bool, b
     // app sees the whole body in one event).
     var client_buf: [64]u8 = undefined;
     const client_host = peerIpString(conn, &client_buf);
-    const start = bridge.httpDispatchStart(req, body, more_body, keep_alive, client_host, 0, conn.allocator) orelse {
+    const start = bridge.httpDispatchStart(req, body, more_body, keep_alive, client_host, conn.peer_port, conn.allocator) orelse {
         sendStatus(loop, conn, 500, "Internal Server Error");
         return;
     };
@@ -4955,7 +4973,7 @@ fn startWebSocket(loop: *eventloop.Loop, conn: *Connection) void {
 
     var client_buf: [64]u8 = undefined;
     const client_host = peerIpString(conn, &client_buf);
-    const opened = bridge.wsOpen(req, client_host, 0, conn.allocator) orelse {
+    const opened = bridge.wsOpen(req, client_host, conn.peer_port, conn.allocator) orelse {
         sendStatus(loop, conn, 500, "Internal Server Error");
         return;
     };

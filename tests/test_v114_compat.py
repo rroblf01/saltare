@@ -97,7 +97,8 @@ def test_root_path_and_client_and_extensions() -> None:
     assert r.status_code == 200
     data = r.json()
     assert data["root_path"] == "/api"
-    assert data["client"] == ["127.0.0.1", 0]
+    assert data["client"][0] == "127.0.0.1"
+    assert isinstance(data["client"][1], int)
     assert "http.response.pathsend" in data["extensions"]
     assert "http.response.trailers" in data["extensions"]
     assert "http.response.early_hint" in data["extensions"]
@@ -119,7 +120,7 @@ def test_forwarded_allow_ips_rejects_untrusted_peer() -> None:
     r = _get(port, headers={"X-Forwarded-For": "203.0.113.99"})
     assert r.status_code == 200
     # Peer is 127.0.0.1, not in the allowlist -> header is ignored.
-    assert r.json()["client"] == ["127.0.0.1", 0]
+    assert r.json()["client"][0] == "127.0.0.1"
 
 
 def test_forwarded_allow_ips_accepts_trusted_peer() -> None:
