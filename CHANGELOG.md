@@ -130,6 +130,10 @@ on Zig 0.17.1: 547 passed, 2 skipped.
   the Linux / macOS / arm64 test matrices, so free-threaded CPython gets a
   real wheel instead of falling back to the sdist.
 
+- **Daphne in the benchmark harness.** `benchmarks.run_daphne` plus
+  `--include-daphne` (and the Docker bench stage installs daphne) puts the
+  Channels server in the same RSS/rps table as uvicorn and granian.
+
 - **Request-smuggling guard.** Conflicting duplicate `Content-Length`
   headers are now rejected with 400 (identical duplicates still pass);
   `Transfer-Encoding: chunked` continues to win over `Content-Length`, and

@@ -493,6 +493,9 @@ def main() -> None:
     parser.add_argument("--include-granian", action="store_true",
                         help="also run granian as a third comparison point. "
                              "Requires granian installed in the bench env.")
+    parser.add_argument("--include-daphne", action="store_true",
+                        help="also run daphne (Channels' server). Requires "
+                             "daphne installed in the bench env.")
     args = parser.parse_args()
 
     worker_counts = [int(x) for x in args.multi_worker_counts.split(",") if x]
@@ -508,6 +511,8 @@ def main() -> None:
     ]
     if args.include_granian:
         servers.append(("granian", "benchmarks.run_granian"))
+    if args.include_daphne:
+        servers.append(("daphne", "benchmarks.run_daphne"))
 
     results: list[Result] = []
     for name, module in servers:

@@ -96,7 +96,7 @@ RUN dnf install -y epel-release \
  && dnf clean all
 COPY --from=builder /dist /dist
 RUN pip install --no-deps /dist/saltare-*.whl \
- && pip install uvicorn granian
+ && pip install uvicorn granian daphne
 WORKDIR /work
 COPY benchmarks /work/benchmarks
 # Path on RHEL/AlmaLinux: /usr/lib64/libmimalloc.so.2.x — point at the
@@ -104,7 +104,7 @@ COPY benchmarks /work/benchmarks
 ENV LD_PRELOAD=/usr/lib64/libmimalloc.so.2
 # Default invocation: --include-granian so the table has all three servers.
 # Override with `docker run ... saltare-bench python -m benchmarks.bench [flags]`.
-CMD ["python", "-m", "benchmarks.bench", "--include-granian"]
+CMD ["python", "-m", "benchmarks.bench", "--include-granian", "--include-daphne"]
 
 # ---------------------------------------------------------------------------
 # Stage 7: Minimal export. `--output=dist` lets BuildKit copy /dist out.
