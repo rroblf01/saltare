@@ -66,22 +66,22 @@ jobs:
           # there.
           - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 1, pys: "cp311 cp312" }
           - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 3, pys: "cp315" }
+          - { os: ubuntu-latest,     arch: x86_64,  libc: manylinux, shard: 3, pys: "cp315 cp315t" }
           - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 1, pys: "cp311 cp312" }
           - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 3, pys: "cp315" }
+          - { os: ubuntu-latest,     arch: x86_64,  libc: musllinux, shard: 3, pys: "cp315 cp315t" }
           - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 1, pys: "cp311 cp312" }
           - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 3, pys: "cp315" }
+          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: manylinux, shard: 3, pys: "cp315 cp315t" }
           - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 1, pys: "cp311 cp312" }
           - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 2, pys: "cp313 cp314" }
-          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 3, pys: "cp315" }
+          - { os: ubuntu-24.04-arm,  arch: aarch64, libc: musllinux, shard: 3, pys: "cp315 cp315t" }
           # v1.12: macOS arm64 rejoins the matrix (2+2+1 shards like
           # Linux). No macOS x86_64: negligible demand, and an Intel
           # wheel would need Rosetta or a separate runner.
           - { os: macos-14, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312" }
           - { os: macos-14, arch: arm64, libc: macos, shard: 2, pys: "cp313 cp314" }
-          - { os: macos-14, arch: arm64, libc: macos, shard: 3, pys: "cp315" }
+          - { os: macos-14, arch: arm64, libc: macos, shard: 3, pys: "cp315 cp315t" }
     steps:
       - uses: actions/checkout@v7
 
