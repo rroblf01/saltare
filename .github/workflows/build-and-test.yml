@@ -82,8 +82,8 @@ jobs:
           # macOS arm64 capacity is constrained; a third job can sit in the
           # "not acquired by any runner" queue until GitHub cancels it (seen
           # on run 46686939810). Two shards have always acquired runners.
-          - { os: macos-15, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312 cp313" }
-          - { os: macos-15, arch: arm64, libc: macos, shard: 2, pys: "cp314 cp315 cp315t" }
+          - { os: macos-26, arch: arm64, libc: macos, shard: 1, pys: "cp311 cp312 cp313" }
+          - { os: macos-26, arch: arm64, libc: macos, shard: 2, pys: "cp314 cp315 cp315t" }
     steps:
       - uses: actions/checkout@v7
 
@@ -354,7 +354,7 @@ jobs:
   test_macos:
     name: test macos arm64 cp${{ matrix.py_short }}
     needs: build_wheels
-    runs-on: macos-15
+    runs-on: macos-26
     strategy:
       fail-fast: false
       matrix:

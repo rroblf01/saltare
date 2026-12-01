@@ -55,7 +55,7 @@ jobs:
   # workflow. A release is not published with a red platform.
   #
   # v1.12: macOS arm64 is a release-gated platform again (it builds and
-  # its suite runs on macos-15). No macOS x86_64 wheel is built, so
+  # its suite runs on macos-26). No macOS x86_64 wheel is built, so
   # there is nothing Intel to gate on.
   #
   # The `if:` is redundant with this file's tag-only trigger. It is kept

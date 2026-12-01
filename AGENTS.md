@@ -45,7 +45,7 @@ uv pip install -e . --no-deps --no-build-isolation   # rebuild the Zig core (~6 
 
 ## Platform support: Linux is primary, macOS arm64 ships since v1.12
 
-macOS arm64 is a released, CI-gated platform (wheels build on `macos-15`,
+macOS arm64 is a released, CI-gated platform (wheels build on `macos-26`,
 `test_macos` runs the full suite and blocks publish). There is deliberately
 **no Intel wheel** (negligible demand; would need Rosetta or a second runner)
 and benchmarks stay Linux-only (`benchmarks/` reads `/proc`, fails soft to 0).
@@ -205,5 +205,5 @@ One source of truth for the runtime version: `pub const VERSION` in `src/zig/ser
   A branch push therefore cannot reach PyPI *structurally*, not just via a condition.
   Before this split the pipeline was tag-only, so a push to `main` ran nothing at all.
   Only publish when the whole suite is green — `test_macos` (full suite on
-  `macos-15`, after `brew install openssl@3 brotli zstd`) blocks publish
+  `macos-26`, after `brew install openssl@3 brotli zstd`) blocks publish
   since v1.12, same as the Linux stages.
