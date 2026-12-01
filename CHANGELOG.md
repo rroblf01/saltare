@@ -7,7 +7,7 @@ default request-body cap.** Two defects were hiding behind one symptom: a 2 MB
 upload hung until the client timed out on a default server. Both are fixed,
 chunked bodies get the same treatment, and `max_request_body` now defaults to
 Unlimited to match uvicorn/daphne. Verified with a clean CPython 3.15.0 build
-on Zig 0.17.1: 549 passed, 2 skipped.
+on Zig 0.17.1: 550 passed, 2 skipped.
 
 - **The 16 KiB cliff, measured.** With the stock pool (4 KiB primary, 16 KiB
   overflow), `POST` bodies of 100 B, 4 KB and 12 KB returned `200`; 16 384 B
